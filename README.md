@@ -278,7 +278,8 @@ They are parsed in the following precedence order.
    - `<name>` can be any string and is only used to group rules together
    - `<param>` can be:
        - `action` - supported values:
-           - `auth` (default)
+           - `auth` (default) - require authentication, redirecting to the provider to log in if needed
+           - `auth-no-redirect` - require authentication, but respond `401` instead of redirecting
            - `soft-auth`
            - `allow`
            - `login`
@@ -324,7 +325,7 @@ They are parsed in the following precedence order.
 
   Specifies the behavior when a request does not match any additionally defined `rules`. 
   
-  Valid options: `auth`, `soft-auth`, `allow`, `login`, `logout`, `callback`
+  Valid options: `auth`, `auth-no-redirect`, `soft-auth`, `allow`, `login`, `logout`, `callback`
 
   Default: `auth` (i.e. all requests require authentication)
 
@@ -486,6 +487,29 @@ Two criteria must be met for an `auth-host` to be used:
 2. `auth-host` is also subdomain of same `cookie-domain`
 
 Please note: For Auth Host mode to work, you must ensure that requests to your auth-host are routed to the traefik-forward-auth container, as demonstrated with the service labels in the [docker-compose-auth.yml](examples/traefik-v2/swarm/docker-compose-auth-host.yml) example and the [ingressroute resource](examples/traefik-v2/kubernetes/advanced-separate-pod/traefik-forward-auth/ingress.yaml) in a kubernetes example.
+
+### Authenticating requests that cannot follow a redirect
+
+The default `auth` action answers an unauthenticated request with a redirect to the provider, which starts an
+interactive login. That is the right behaviour for a browser navigation, but not for a background or XHR
+request: the caller cannot complete a login, so the redirect is at best useless. It is also actively harmful,
+because issuing it resets the CSRF cookie of any login flow that is in progress — so a background request
+firing while the user is midway through logging in on another tab can break that login.
+
+`soft-auth` is not a substitute. It answers `200` for unauthenticated requests, merely blanking the
+configured headers, which lets the request reach the upstream service. That is only safe when the upstream
+performs its own authentication.
+
+Use `auth-no-redirect` for these routes. It applies exactly the same checks as `auth` — a valid auth cookie
+and a passing `auth-rule` — but answers `401` instead of redirecting, and never touches the CSRF cookie:
+
+```yaml
+rules:
+  api:
+    action: auth-no-redirect
+    route-rule: 'PathPrefix(`/api/`)'
+    priority: 100
+```
 
 ### Logging in
 

@@ -81,6 +81,8 @@ func (s *Server) Handler(action, providerName, rule string, authPred authrule.Pr
 		return s.softAuthHandler(providerName, rule, authPred)
 	case "auth":
 		return s.hardAuthHandler(providerName, rule, authPred)
+	case "auth-no-redirect":
+		return s.denyAuthHandler(providerName, rule, authPred)
 	case "callback":
 		return s.AuthCallbackHandler()
 	case "login":
@@ -129,21 +131,49 @@ func GetUserinfoFromCookie(r *http.Request) any {
 	return nil
 }
 
+// authMode determines how a request that carries no valid auth cookie is handled.
+type authMode int
+
+const (
+	// authModeRedirect redirects an unauthenticated request to the provider to
+	// start a login flow.
+	authModeRedirect authMode = iota
+	// authModeSoft lets an unauthenticated request through with the configured
+	// headers blanked, leaving the decision to the upstream service.
+	authModeSoft
+	// authModeDeny rejects an unauthenticated request with 401 and never starts
+	// a login flow.
+	authModeDeny
+)
+
 // softAuthHandler Soft-authenticates requests
 func (s *Server) softAuthHandler(providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
-	return s.authHandler(providerName, rule, true, authPred)
+	return s.authHandler(providerName, rule, authModeSoft, authPred)
 }
 
-// hardAuthHandler Authenticates requests
+// hardAuthHandler Authenticates requests, redirecting to the provider when the
+// request is not yet authenticated.
 func (s *Server) hardAuthHandler(providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
-	return s.authHandler(providerName, rule, false, authPred)
+	return s.authHandler(providerName, rule, authModeRedirect, authPred)
 }
 
-func (s *Server) authHandler(providerName, rule string, soft bool, authPred authrule.Predicate) http.HandlerFunc {
+// denyAuthHandler Authenticates requests, rejecting unauthenticated ones with
+// 401 rather than redirecting them to the provider.
+//
+// This is intended for routes that cannot act on a redirect, such as background
+// or XHR requests. Redirecting those is not only useless to the caller, it also
+// resets the CSRF cookie of any login flow that is concurrently in progress
+// (see authRedirect), which can break an interactive login happening in another
+// tab of the same browser.
+func (s *Server) denyAuthHandler(providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
+	return s.authHandler(providerName, rule, authModeDeny, authPred)
+}
+
+func (s *Server) authHandler(providerName, rule string, mode authMode, authPred authrule.Predicate) http.HandlerFunc {
 	p, _ := config.GetProvider(providerName)
 
 	var unauthorized func(w http.ResponseWriter)
-	if soft {
+	if mode == authModeSoft {
 		unauthorized = func(w http.ResponseWriter) {
 			// Set empty values before passing the request so that they cannot be impersonated
 			for _, h := range config.Headers {
@@ -178,13 +208,12 @@ func (s *Server) authHandler(providerName, rule string, soft bool, authPred auth
 		// Get user from cookie
 		userinfo := GetUserinfoFromCookie(r)
 		if userinfo == nil {
-			if soft {
-				unauthorized(w)
-				return
-			} else {
+			if mode == authModeRedirect {
 				s.authRedirect(logger, w, r, p, currentUrl(r), true)
-				return
+			} else {
+				unauthorized(w)
 			}
+			return
 		}
 
 		// Check that the token has expected fields

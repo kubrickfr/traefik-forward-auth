@@ -177,6 +177,126 @@ func TestServerAuthHandlerValid(t *testing.T) {
 	assert.Equal([]string{"test@example.com"}, users, "X-Forwarded-User header should match user")
 }
 
+func TestServerSoftAuthHandler(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	config.Rules["api"] = &Rule{
+		Action:    "soft-auth",
+		RouteRule: "PathPrefix(`/api/`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	// Soft-auth deliberately lets unauthenticated requests reach the upstream
+	// service. Only the identity headers are blanked, so that they cannot be
+	// impersonated by the caller.
+	req := newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode, "soft-auth should pass unauthenticated requests through")
+	assert.Equal([]string{""}, res.Header["X-Forwarded-User"],
+		"soft-auth should blank the user header for unauthenticated requests")
+
+	// A valid cookie still populates the header.
+	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	c, err := MakeCookie(req, m{"email": "test@example.com"})
+	assert.NoError(err)
+
+	res, _ = doHttpRequest(req, c)
+	assert.Equal(200, res.StatusCode, "soft-auth should allow authenticated requests")
+	assert.Equal([]string{"test@example.com"}, res.Header["X-Forwarded-User"],
+		"soft-auth should pass the user through when authenticated")
+}
+
+func TestServerAuthNoRedirectHandler(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	config.Rules["api"] = &Rule{
+		Action:    "auth-no-redirect",
+		RouteRule: "PathPrefix(`/api/`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	// Unauthenticated requests must be denied outright, never redirected and
+	// never passed through.
+	req := newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(401, res.StatusCode, "unauthenticated request should be denied, not redirected")
+	assert.Empty(res.Header.Get("Location"), "denied request should not carry a redirect")
+
+	// The default rule still redirects, so the two modes coexist.
+	req = newHTTPRequest("GET", "http://example.com/page")
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(307, res.StatusCode, "routes outside the rule should still redirect")
+
+	// A valid cookie is accepted exactly as it is under "auth".
+	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	c, err := MakeCookie(req, m{"email": "test@example.com"})
+	assert.NoError(err)
+
+	res, _ = doHttpRequest(req, c)
+	assert.Equal(200, res.StatusCode, "valid request should be allowed")
+	assert.Equal([]string{"test@example.com"}, res.Header["X-Forwarded-User"],
+		"valid request should pass the user through")
+
+	// An authenticated user who fails the auth-rule is denied, not redirected.
+	config.Rules["api"].AuthRule = "Regexp(`email`, `^.+@test.com$`)"
+
+	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	c, err = MakeCookie(req, m{"email": "test@example.com"})
+	assert.NoError(err)
+
+	res, _ = doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode, "request failing the auth rule should be denied")
+	assert.Empty(res.Header.Get("Location"), "denied request should not carry a redirect")
+}
+
+func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	config.Rules["api"] = &Rule{
+		Action:    "auth-no-redirect",
+		RouteRule: "PathPrefix(`/api/`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	// A background request hitting an "auth" route mid-login clears the CSRF
+	// cookie of the in-flight login (authRedirect clears every cookie whose name
+	// contains the CSRF cookie name before issuing a new one). "auth-no-redirect"
+	// must not do that, or it would break an interactive login happening in
+	// another tab of the same browser.
+	_, nonce := Nonce()
+	inFlight := MakeCSRFCookie(newHTTPRequest("GET", "http://example.com/"), nonce)
+
+	req := newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	res, _ := doHttpRequest(req, inFlight)
+
+	assert.Equal(401, res.StatusCode, "unauthenticated request should be denied")
+	for _, c := range res.Cookies() {
+		assert.NotContains(c.Name, config.CSRFCookieName,
+			"auth-no-redirect must not touch CSRF cookies of an in-flight login")
+	}
+
+	// Contrast: the redirecting "auth" mode does clear it.
+	config.Rules["api"].Action = "auth"
+
+	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	res, _ = doHttpRequest(req, inFlight)
+
+	assert.Equal(307, res.StatusCode, "auth mode should redirect")
+	var cleared bool
+	for _, c := range res.Cookies() {
+		if c.Name == inFlight.Name && c.Value == "" {
+			cleared = true
+		}
+	}
+	assert.True(cleared, "auth mode clears the in-flight CSRF cookie; this is what auth-no-redirect avoids")
+}
+
 func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

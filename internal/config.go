@@ -310,7 +310,12 @@ func (c *Config) IsIPAddressAuthenticated(addresses string) (bool, error) {
 // Rule holds defined rules
 type Rule struct {
 	// Action defines auth action to take no this route.
-	// 	Allowed values: "allow", "soft-auth", "allow", "login", "logout", "callback"
+	// 	Allowed values: "auth", "auth-no-redirect", "soft-auth", "allow", "login", "logout", "callback"
+	//
+	// "auth" redirects an unauthenticated request to the provider to log in.
+	// "auth-no-redirect" rejects it with 401 instead, for routes that cannot act
+	// on a redirect (background or XHR requests).
+	// "soft-auth" lets it through with the configured headers blanked.
 	Action string `mapstructure:"action"`
 	// RouteRule defines router rule to determine which request matches this rule.
 	// Uses traefik v3 router syntax.
@@ -341,7 +346,7 @@ type Rule struct {
 
 // setup performs validation and setup.
 func (r *Rule) setup(c *Config) error {
-	allowed := []string{"auth", "soft-auth", "allow", "login", "logout", "callback"}
+	allowed := []string{"auth", "auth-no-redirect", "soft-auth", "allow", "login", "logout", "callback"}
 	if !lo.Contains(allowed, r.Action) {
 		return fmt.Errorf("invalid rule action, must be one of: %v", allowed)
 	}
