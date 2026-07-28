@@ -239,7 +239,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		if !valid {
 			logger.WithFields(logrus.Fields{
 				"error":       err,
-				"csrf_cookie": c,
+				"csrf_cookie": c.Name,
 			}).Warn("Error validating csrf cookie")
 			http.Error(w, "Not authorized", 401)
 			return
@@ -250,7 +250,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		if err != nil {
 			logger.WithFields(logrus.Fields{
 				"error":       err,
-				"csrf_cookie": c,
+				"csrf_cookie": c.Name,
 				"provider":    providerName,
 			}).Warn("Invalid provider in csrf cookie")
 			http.Error(w, "Not authorized", 401)
@@ -414,9 +414,48 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 	http.Redirect(w, r, loginURL, http.StatusTemporaryRedirect)
 
 	logger.WithFields(logrus.Fields{
-		"csrf_cookie": csrf,
+		"csrf_cookie": csrf.Name,
 		"login_url":   loginURL,
 	}).Debug("Set CSRF cookie and redirected to provider login url")
+}
+
+// redactedURI removes credential-bearing query parameters so that a request URI
+// can safely be logged. The OAuth authorization code arrives as a query
+// parameter on the callback URL, so logging the URI verbatim writes a live
+// credential to the log.
+func redactedURI(uri string) string {
+	u, err := url.Parse(uri)
+	if err != nil {
+		// Without a parse we cannot tell what the string contains, so do not log it.
+		return redactedPlaceholder
+	}
+
+	query := u.Query()
+	var found bool
+	for _, key := range []string{"code", "access_token", "id_token"} {
+		if query.Has(key) {
+			query.Set(key, redactedPlaceholder)
+			found = true
+		}
+	}
+	if !found {
+		return uri
+	}
+
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+// cookieNames lists the names of the request's cookies. Values are deliberately
+// omitted: the auth cookie is a bearer credential and the CSRF cookie is a live
+// login nonce, neither of which belongs in a log.
+func cookieNames(r *http.Request) []string {
+	cookies := r.Cookies()
+	names := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		names = append(names, c.Name)
+	}
+	return names
 }
 
 func (s *Server) logger(r *http.Request, handler, rule, msg string) *logrus.Entry {
@@ -427,13 +466,13 @@ func (s *Server) logger(r *http.Request, handler, rule, msg string) *logrus.Entr
 		"method":    escapeNewlines(r.Header.Get("X-Forwarded-Method")),
 		"proto":     escapeNewlines(r.Header.Get("X-Forwarded-Proto")),
 		"host":      escapeNewlines(r.Header.Get("X-Forwarded-Host")),
-		"uri":       escapeNewlines(r.Header.Get("X-Forwarded-Uri")),
+		"uri":       redactedURI(escapeNewlines(r.Header.Get("X-Forwarded-Uri"))),
 		"source_ip": escapeNewlines(r.Header.Get("X-Forwarded-For")),
 	})
 
 	// Log request
 	logger.WithFields(logrus.Fields{
-		"cookies": r.Cookies(),
+		"cookies": cookieNames(r),
 	}).Debug(msg)
 
 	return logger

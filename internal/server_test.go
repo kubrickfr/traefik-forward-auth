@@ -678,3 +678,57 @@ func newHTTPRequest(method, target string) *http.Request {
 	r.Header.Add("X-Forwarded-For", "127.0.0.1")
 	return r
 }
+
+func TestRedactedURI(t *testing.T) {
+	assert := assert.New(t)
+
+	// The authorization code is a live credential and must never be logged.
+	assert.NotContains(redactedURI("/_oauth?state=abc&code=4/P7q7W91a"), "4/P7q7W91a")
+	assert.Contains(redactedURI("/_oauth?state=abc&code=4/P7q7W91a"), "state=abc",
+		"non-credential parameters should survive, they are useful when debugging")
+
+	for _, uri := range []string{
+		"/_oauth?code=secret-code",
+		"/cb?access_token=secret-token",
+		"/cb?id_token=secret-token",
+		"/cb?CODE=x&code=secret-code",
+	} {
+		out := redactedURI(uri)
+		assert.NotContains(out, "secret-code", "uri: %s", uri)
+		assert.NotContains(out, "secret-token", "uri: %s", uri)
+	}
+
+	// URIs with nothing to hide are passed through untouched.
+	assert.Equal("/api/v2/torrents/info?filter=all", redactedURI("/api/v2/torrents/info?filter=all"))
+	assert.Equal("/foo", redactedURI("/foo"))
+
+	// An unparseable URI could hide anything, so none of it is logged.
+	assert.Equal(redactedPlaceholder, redactedURI("%zz"))
+}
+
+func TestLoggerDoesNotLogCredentials(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+	log.SetLevel(logrus.DebugLevel)
+
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state=abcdef&code=live-authorization-code")
+	c, err := MakeCookie(req, m{"email": "test@example.com"})
+	assert.NoError(err)
+	req.Header.Add("Cookie", c.String())
+
+	NewServer().logger(req, "AuthCallback", "default", "Handling callback")
+
+	entries := hook.AllEntries()
+	require.Len(t, entries, 1)
+	rendered := fmt.Sprintf("%v %v", entries[0].Message, entries[0].Data)
+
+	assert.NotContains(rendered, "live-authorization-code",
+		"the OAuth code arrives on the callback URI and must not be logged")
+	assert.NotContains(rendered, c.Value,
+		"the auth cookie is a bearer credential and must not be logged")
+	assert.Contains(rendered, config.CookieName,
+		"cookie names are still logged, only the values are withheld")
+}

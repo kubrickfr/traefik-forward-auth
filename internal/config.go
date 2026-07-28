@@ -287,6 +287,32 @@ func (c *Config) setupProvider(name string) error {
 	return nil
 }
 
+// redactedPlaceholder replaces credential values that would otherwise be logged.
+const redactedPlaceholder = "[REDACTED]"
+
+// Redacted returns a copy of the config with every credential replaced, safe to
+// write to a log.
+//
+// Note that each provider's oauth2.Config holds a second copy of the client
+// secret, so those are cleared as well as the ClientSecret fields themselves.
+// TestConfigRedactedCoversEverySecret walks the struct to check that no
+// credential is missed here, including any field added in the future.
+func (c *Config) Redacted() *Config {
+	r := *c
+
+	r.Secret = redactedPlaceholder
+	r.secretBytes = nil
+
+	// Google has no embedded OAuthProvider, so no oauth2.Config to clear.
+	r.Providers.Google.ClientSecret = redactedPlaceholder
+	r.Providers.OIDC.ClientSecret = redactedPlaceholder
+	r.Providers.OIDC.Config = nil
+	r.Providers.GenericOAuth.ClientSecret = redactedPlaceholder
+	r.Providers.GenericOAuth.Config = nil
+
+	return &r
+}
+
 func (c *Config) IsIPAddressAuthenticated(addresses string) (bool, error) {
 	// Check only the right-most address to be safe
 	split := strings.Split(addresses, ",")

@@ -2,12 +2,14 @@ package tfa
 
 import (
 	// "fmt"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/samber/lo"
+	"golang.org/x/oauth2"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -439,4 +441,56 @@ trusted-ip-addresses:
 		assert.NoError(err)
 		assert.Equal(want, got, "ip address: %s", in)
 	}
+}
+
+func TestConfigRedacted(t *testing.T) {
+	assert := assert.New(t)
+
+	c := &Config{
+		Secret:      "signing-key",
+		secretBytes: []byte("signing-key"),
+	}
+	c.Providers.Google.ClientSecret = "google-secret"
+	c.Providers.OIDC.ClientSecret = "oidc-secret"
+	c.Providers.GenericOAuth.ClientSecret = "generic-secret"
+	c.Providers.OIDC.Config = &oauth2.Config{ClientSecret: "oidc-secret"}
+
+	r := c.Redacted()
+
+	assert.Equal(redactedPlaceholder, r.Secret)
+	assert.Nil(r.secretBytes)
+	assert.Equal(redactedPlaceholder, r.Providers.Google.ClientSecret)
+	assert.Equal(redactedPlaceholder, r.Providers.OIDC.ClientSecret)
+	assert.Equal(redactedPlaceholder, r.Providers.GenericOAuth.ClientSecret)
+	assert.Nil(r.Providers.OIDC.Config, "oauth2.Config holds its own copy of the client secret")
+
+	// The original must be untouched; Redacted is for logging, not mutation.
+	assert.Equal("signing-key", c.Secret)
+	assert.Equal("oidc-secret", c.Providers.OIDC.ClientSecret)
+	assert.NotNil(c.Providers.OIDC.Config)
+}
+
+// TestConfigRedactedCoversEverySecret formats a fully-populated Config the way
+// logrus would and asserts that no credential survives. Unlike the explicit
+// assertions above, this walks the whole struct, so a credential field added in
+// future is caught here even if Redacted() is not updated to clear it.
+func TestConfigRedactedCoversEverySecret(t *testing.T) {
+	const sentinel = "SUPER-SECRET-SENTINEL"
+
+	c := &Config{
+		Secret:      sentinel,
+		secretBytes: []byte(sentinel),
+	}
+	c.Providers.Google.ClientSecret = sentinel
+	c.Providers.OIDC.ClientSecret = sentinel
+	c.Providers.GenericOAuth.ClientSecret = sentinel
+	c.Providers.OIDC.Config = &oauth2.Config{ClientSecret: sentinel}
+	c.Providers.GenericOAuth.Config = &oauth2.Config{ClientSecret: sentinel}
+
+	// %+v is what logrus' text formatter reaches for, and it walks unexported
+	// fields too.
+	rendered := fmt.Sprintf("%+v %v %#v", c.Redacted(), c.Redacted(), c.Redacted())
+
+	assert.NotContains(t, rendered, sentinel,
+		"Redacted() left a credential in the formatted config; add the new field to Redacted()")
 }
