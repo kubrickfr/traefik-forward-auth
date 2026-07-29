@@ -272,6 +272,28 @@ func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
 	assert.Equal(307, res.StatusCode, "invalid ip should not be allowed")
 }
 
+func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Only cookies named like our own CSRF cookies should be cleared, not
+	// unrelated cookies that happen to contain the configured name
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	stale := &http.Cookie{Name: buildCSRFCookieName("abcdef78901234567890123456789012"), Value: "stale"}
+	foreign := &http.Cookie{Name: "third_party" + config.CSRFCookieName, Value: "keep"}
+	req.Header.Add("Cookie", stale.String())
+	req.Header.Add("Cookie", foreign.String())
+
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+
+	cleared := lo.FilterMap(res.Cookies(), func(c *http.Cookie, _ int) (string, bool) {
+		return c.Name, c.Value == ""
+	})
+	assert.Contains(cleared, stale.Name, "stale csrf cookie should be cleared")
+	assert.NotContains(cleared, foreign.Name, "unrelated cookie should not be cleared")
+}
+
 func TestServerAuthCallback(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)

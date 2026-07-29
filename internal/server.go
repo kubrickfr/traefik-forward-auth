@@ -395,7 +395,7 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 
 	// clean existing CSRF cookie
 	for _, v := range r.Cookies() {
-		if strings.Contains(v.Name, config.CSRFCookieName) {
+		if isCSRFCookieName(v.Name) {
 			http.SetCookie(w, ClearCSRFCookie(r, v))
 		}
 	}
