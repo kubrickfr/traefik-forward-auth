@@ -53,13 +53,13 @@ func (o *GenericOAuth) Setup() error {
 }
 
 // GetLoginURL provides the login url for the given redirect uri and state
-func (o *GenericOAuth) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
-	return o.OAuthGetLoginURL(redirectURI, state, allowPrompt)
+func (o *GenericOAuth) GetLoginURL(redirectURI, state string, secrets FlowSecrets, allowPrompt bool) string {
+	return o.OAuthGetLoginURL(redirectURI, state, secrets, allowPrompt)
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (o *GenericOAuth) ExchangeCode(redirectURI, code string) (string, error) {
-	token, err := o.OAuthExchangeCode(redirectURI, code)
+func (o *GenericOAuth) ExchangeCode(redirectURI, code string, secrets FlowSecrets) (string, error) {
+	token, err := o.OAuthExchangeCode(redirectURI, code, secrets)
 	if err != nil {
 		return "", err
 	}
@@ -68,7 +68,10 @@ func (o *GenericOAuth) ExchangeCode(redirectURI, code string) (string, error) {
 }
 
 // GetUser uses the given token and returns a UserID
-func (o *GenericOAuth) GetUser(token string) (any, error) {
+//
+// The OIDC nonce is not asserted here: this provider reads a plain userinfo
+// endpoint with the access token, and there is no ID token to carry a nonce.
+func (o *GenericOAuth) GetUser(token string, _ FlowSecrets) (any, error) {
 	req, err := http.NewRequest("GET", o.UserURL, nil)
 	if err != nil {
 		return "", err

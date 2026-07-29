@@ -1,7 +1,10 @@
 package tfa
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +14,16 @@ import (
 
 	"github.com/traPtitech/traefik-forward-auth/internal/provider"
 	"github.com/traPtitech/traefik-forward-auth/internal/token"
+)
+
+const (
+	// csrfNonceLen is the length, in hex characters, of a CSRF cookie value.
+	csrfNonceLen = 64
+	// csrfNoncePublicLen is the length of the leading part of a CSRF cookie
+	// value that travels back to us in the state parameter. The remainder of
+	// the nonce never leaves the browser, so anyone who merely observed a
+	// callback URL cannot reproduce the secrets derived from it.
+	csrfNoncePublicLen = 32
 )
 
 // Request Validation
@@ -204,17 +217,17 @@ func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 
 // ValidateCSRFCookie validates the csrf cookie against state
 func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider string, redirect string, err error) {
-	if len(c.Value) != 32 {
+	if len(c.Value) != csrfNonceLen {
 		return false, "", "", errors.New("invalid CSRF cookie value")
 	}
 
-	// Check nonce match
-	if c.Value != state[:32] {
+	// Check nonce match - only the public part of the nonce is in the state
+	if c.Value[:csrfNoncePublicLen] != state[:csrfNoncePublicLen] {
 		return false, "", "", errors.New("CSRF cookie does not match state")
 	}
 
 	// Extract provider
-	params := state[33:]
+	params := state[csrfNoncePublicLen+1:]
 	split := strings.Index(params, ":")
 	if split == -1 {
 		return false, "", "", errors.New("invalid CSRF state format")
@@ -225,27 +238,56 @@ func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider stri
 }
 
 // MakeState generates a state value
+//
+// Only the public part of the nonce is included: the state is echoed through
+// the provider and ends up in browser histories, referrers and access logs,
+// while the rest of the nonce must stay secret to the browser logging in.
 func MakeState(returnUrl string, p provider.Provider, nonce string) string {
-	return fmt.Sprintf("%s:%s:%s", nonce, p.Name(), returnUrl)
+	return fmt.Sprintf("%s:%s:%s", nonce[:csrfNoncePublicLen], p.Name(), returnUrl)
 }
 
 // ValidateState checks whether the state is of right length.
 func ValidateState(state string) error {
-	if len(state) < 34 {
+	if len(state) < csrfNoncePublicLen+2 {
 		return errors.New("invalid CSRF state value")
 	}
 	return nil
 }
 
-// Nonce generates a random nonce
+// Nonce generates a random nonce, used as the value of a CSRF cookie
 func Nonce() (error, string) {
-	nonce := make([]byte, 16)
+	nonce := make([]byte, csrfNonceLen/2)
 	_, err := rand.Read(nonce)
 	if err != nil {
 		return err, ""
 	}
 
 	return nil, fmt.Sprintf("%x", nonce)
+}
+
+// DeriveFlowSecrets derives the PKCE code verifier and the OIDC nonce for a
+// login flow from the value of its CSRF cookie.
+//
+// tfa keeps no server-side session, so neither secret can simply be remembered
+// between the authorize request and the callback. Deriving them with the
+// signing secret as the HMAC key makes them a deterministic function of the
+// CSRF cookie, which only the browser that started the flow holds, so the
+// callback can only be completed from that browser.
+func DeriveFlowSecrets(nonce string) provider.FlowSecrets {
+	return provider.FlowSecrets{
+		CodeVerifier: deriveFlowSecret(nonce, "pkce"),
+		Nonce:        deriveFlowSecret(nonce, "nonce"),
+	}
+}
+
+// deriveFlowSecret derives one labelled secret from the given nonce. The label
+// keeps the secrets independent, which matters because the OIDC nonce is sent
+// to the provider in the clear while the code verifier must stay secret.
+func deriveFlowSecret(nonce, label string) string {
+	mac := hmac.New(sha256.New, config.secretBytes)
+	mac.Write([]byte(nonce))
+	mac.Write([]byte(label))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // Cookie domain

@@ -61,13 +61,13 @@ func (o *OIDC) Setup() error {
 }
 
 // GetLoginURL provides the login url for the given redirect uri and state
-func (o *OIDC) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
-	return o.OAuthGetLoginURL(redirectURI, state, allowPrompt)
+func (o *OIDC) GetLoginURL(redirectURI, state string, secrets FlowSecrets, allowPrompt bool) string {
+	return o.OAuthGetLoginURL(redirectURI, state, secrets, allowPrompt, oidc.Nonce(secrets.Nonce))
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (o *OIDC) ExchangeCode(redirectURI, code string) (string, error) {
-	token, err := o.OAuthExchangeCode(redirectURI, code)
+func (o *OIDC) ExchangeCode(redirectURI, code string, secrets FlowSecrets) (string, error) {
+	token, err := o.OAuthExchangeCode(redirectURI, code, secrets)
 	if err != nil {
 		return "", err
 	}
@@ -82,7 +82,7 @@ func (o *OIDC) ExchangeCode(redirectURI, code string) (string, error) {
 }
 
 // GetUser uses the given token and returns a complete provider.User object
-func (o *OIDC) GetUser(token string) (any, error) {
+func (o *OIDC) GetUser(token string, secrets FlowSecrets) (any, error) {
 	ctx, cancel := context.WithDeadline(o.ctx, time.Now().Add(5*time.Second))
 	defer cancel()
 
@@ -90,6 +90,13 @@ func (o *OIDC) GetUser(token string) (any, error) {
 	idToken, err := o.verifier.Verify(ctx, token)
 	if err != nil {
 		return nil, err
+	}
+
+	// Check the nonce we sent on the authorize request comes back in the ID
+	// token. A nonce that is sent but never asserted binds nothing, so this
+	// check is what makes sending it worthwhile.
+	if idToken.Nonce != secrets.Nonce {
+		return nil, errors.New("id_token nonce does not match the authorize request")
 	}
 
 	// Extract custom claims

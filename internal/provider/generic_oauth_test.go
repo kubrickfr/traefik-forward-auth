@@ -55,7 +55,7 @@ func TestGenericOAuthGetLoginURL(t *testing.T) {
 	}
 
 	// Check url
-	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", true))
+	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testSecrets, true))
 	assert.Nil(err)
 	assert.Equal("https", uri.Scheme)
 	assert.Equal("provider.com", uri.Host)
@@ -64,11 +64,13 @@ func TestGenericOAuthGetLoginURL(t *testing.T) {
 	// Check query string
 	qs := uri.Query()
 	expectedQs := url.Values{
-		"client_id":     []string{"idtest"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
-		"response_type": []string{"code"},
-		"scope":         []string{"scopetest"},
-		"state":         []string{"state"},
+		"client_id":             []string{"idtest"},
+		"redirect_uri":          []string{"http://example.com/_oauth"},
+		"response_type":         []string{"code"},
+		"scope":                 []string{"scopetest"},
+		"state":                 []string{"state"},
+		"code_challenge":        []string{s256(testSecrets.CodeVerifier)},
+		"code_challenge_method": []string{"S256"},
 	}
 	assert.Equal(expectedQs, qs)
 }
@@ -81,6 +83,7 @@ func TestGenericOAuthExchangeCode(t *testing.T) {
 		"client_id":     []string{"idtest"},
 		"client_secret": []string{"sectest"},
 		"code":          []string{"code"},
+		"code_verifier": []string{testSecrets.CodeVerifier},
 		"grant_type":    []string{"authorization_code"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
 	}
@@ -106,7 +109,7 @@ func TestGenericOAuthExchangeCode(t *testing.T) {
 	// AuthStyleInHeader is attempted
 	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
 
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code", testSecrets)
 	assert.Nil(err)
 	assert.Equal("123456789", token)
 }
@@ -135,7 +138,7 @@ func TestGenericOAuthGetUser(t *testing.T) {
 	// AuthStyleInHeader is attempted
 	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
 
-	userinfo, err := p.GetUser("123456789")
+	userinfo, err := p.GetUser("123456789", testSecrets)
 	assert.Nil(err)
 
 	assert.Equal(m{

@@ -284,8 +284,13 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			return
 		}
 
+		// Re-derive the secrets of the login flow this callback claims to
+		// complete. They come from the CSRF cookie rather than from the state,
+		// so a caller who only knows the state cannot redeem a code with them.
+		secrets := DeriveFlowSecrets(c.Value)
+
 		// Exchange code for token
-		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"))
+		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"), secrets)
 		if err != nil {
 			logger.WithField("error", err).Error("Code exchange failed with provider")
 			http.Error(w, "Service unavailable", 503)
@@ -293,7 +298,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		}
 
 		// Get userinfo
-		userinfo, err := p.GetUser(oauthToken)
+		userinfo, err := p.GetUser(oauthToken, secrets)
 		if err != nil {
 			logger.WithField("error", err).Error("Error getting user")
 			http.Error(w, "Service unavailable", 503)
@@ -410,7 +415,7 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 	}
 
 	// Forward them on
-	loginURL := p.GetLoginURL(redirectUri(r), MakeState(returnUrl, p, nonce), allowPrompt)
+	loginURL := p.GetLoginURL(redirectUri(r), MakeState(returnUrl, p, nonce), DeriveFlowSecrets(nonce), allowPrompt)
 	http.Redirect(w, r, loginURL, http.StatusTemporaryRedirect)
 
 	logger.WithFields(logrus.Fields{

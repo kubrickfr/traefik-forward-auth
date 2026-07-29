@@ -40,7 +40,7 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	defer server.Close()
 
 	// Check url
-	uri, err := url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err := url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", testSecrets, false))
 	assert.Nil(err)
 	assert.Equal(serverURL.Scheme, uri.Scheme)
 	assert.Equal(serverURL.Host, uri.Host)
@@ -49,11 +49,14 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	// Check query string
 	qs := uri.Query()
 	expectedQs := url.Values{
-		"client_id":     []string{"idtest"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
-		"response_type": []string{"code"},
-		"scope":         []string{"openid profile email"},
-		"state":         []string{"state"},
+		"client_id":             []string{"idtest"},
+		"redirect_uri":          []string{"http://example.com/_oauth"},
+		"response_type":         []string{"code"},
+		"scope":                 []string{"openid profile email"},
+		"state":                 []string{"state"},
+		"nonce":                 []string{testSecrets.Nonce},
+		"code_challenge":        []string{s256(testSecrets.CodeVerifier)},
+		"code_challenge_method": []string{"S256"},
 	}
 	assert.Equal(expectedQs, qs)
 
@@ -66,7 +69,7 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	provider.Resource = "resourcetest"
 
 	// Check url
-	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", testSecrets, false))
 	assert.Nil(err)
 	assert.Equal(serverURL.Scheme, uri.Scheme)
 	assert.Equal(serverURL.Host, uri.Host)
@@ -75,12 +78,15 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	// Check query string
 	qs = uri.Query()
 	expectedQs = url.Values{
-		"client_id":     []string{"idtest"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
-		"response_type": []string{"code"},
-		"scope":         []string{"openid profile email"},
-		"state":         []string{"state"},
-		"resource":      []string{"resourcetest"},
+		"client_id":             []string{"idtest"},
+		"redirect_uri":          []string{"http://example.com/_oauth"},
+		"response_type":         []string{"code"},
+		"scope":                 []string{"openid profile email"},
+		"state":                 []string{"state"},
+		"nonce":                 []string{testSecrets.Nonce},
+		"code_challenge":        []string{s256(testSecrets.CodeVerifier)},
+		"code_challenge_method": []string{"S256"},
+		"resource":              []string{"resourcetest"},
 	}
 	assert.Equal(expectedQs, qs)
 
@@ -93,14 +99,15 @@ func TestOIDCExchangeCode(t *testing.T) {
 
 	provider, server, _, _ := setupOIDCTest(t, map[string]map[string]string{
 		"token": {
-			"code":         "code",
-			"grant_type":   "authorization_code",
-			"redirect_uri": "http://example.com/_oauth",
+			"code":          "code",
+			"code_verifier": testSecrets.CodeVerifier,
+			"grant_type":    "authorization_code",
+			"redirect_uri":  "http://example.com/_oauth",
 		},
 	})
 	defer server.Close()
 
-	token, err := provider.ExchangeCode("http://example.com/_oauth", "code")
+	token, err := provider.ExchangeCode("http://example.com/_oauth", "code", testSecrets)
 	assert.Nil(err)
 	assert.Equal("id_123456789", token)
 }
@@ -117,15 +124,58 @@ func TestOIDCGetUser(t *testing.T) {
 		"exp":`+strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)+`,
 		"aud": "idtest",
 		"sub": "1",
+		"nonce": "`+testSecrets.Nonce+`",
 		"email": "example@example.com",
 		"email_verified": true
 	}`))
 
 	// Get user
-	userinfo, err := provider.GetUser(token)
+	userinfo, err := provider.GetUser(token, testSecrets)
 	assert.Nil(err)
 
 	assert.Equal("example@example.com", userinfo.(m)["email"])
+}
+
+func TestOIDCGetUserNonce(t *testing.T) {
+	provider, server, serverURL, key := setupOIDCTest(t, nil)
+	defer server.Close()
+
+	// An ID token is only proof of the identity we asked for if it carries the
+	// nonce of our own authorize request
+	cases := []struct {
+		name  string
+		nonce string
+	}{
+		{
+			name:  "mismatching nonce",
+			nonce: `"nonce": "othernonce",`,
+		},
+		{
+			name:  "missing nonce",
+			nonce: ``,
+		},
+	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			assert := assert.New(t)
+
+			token := key.sign(t, []byte(`{
+				"iss": "`+serverURL.String()+`",
+				"exp":`+strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)+`,
+				"aud": "idtest",
+				"sub": "1",
+				`+cc.nonce+`
+				"email": "example@example.com",
+				"email_verified": true
+			}`))
+
+			userinfo, err := provider.GetUser(token, testSecrets)
+			assert.Nil(userinfo)
+			if assert.Error(err) {
+				assert.Equal("id_token nonce does not match the authorize request", err.Error())
+			}
+		})
+	}
 }
 
 // Utils

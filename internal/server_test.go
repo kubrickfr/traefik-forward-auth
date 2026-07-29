@@ -24,6 +24,10 @@ import (
 
 type m = map[string]any
 
+// testNonce is a CSRF cookie value. Only its first csrfNoncePublicLen
+// characters ever appear in a state parameter.
+const testNonce = "1234567890123456789012345678901234567890123456789012345678901234"
+
 func initTestConfig() *Config {
 	tmpConfigFile := prepareTmpFile("*.yaml", `
 secret: very-secret
@@ -297,21 +301,21 @@ func TestServerAuthCallback(t *testing.T) {
 	assert.Equal(401, res.StatusCode, "auth callback without cookie shouldn't be authorised")
 
 	// Should catch invalid csrf cookie
-	nonce := "12345678901234567890123456789012"
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":http://example.com")
-	c := MakeCSRFCookie(req, "nononononononononononononononono")
+	state := testNonce[:csrfNoncePublicLen]
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+state+":http://example.com")
+	c := MakeCSRFCookie(req, strings.Repeat("no", csrfNonceLen/2))
 	res, _ = doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "auth callback with invalid cookie shouldn't be authorised")
 
 	// Should catch invalid provider cookie
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":invalid:http://example.com")
-	c = MakeCSRFCookie(req, nonce)
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+state+":invalid:http://example.com")
+	c = MakeCSRFCookie(req, testNonce)
 	res, _ = doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "auth callback with invalid provider shouldn't be authorised")
 
 	// Should redirect valid request
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
-	c = MakeCSRFCookie(req, nonce)
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+state+":google:http://example.com")
+	c = MakeCSRFCookie(req, testNonce)
 	res, _ = doHttpRequest(req, c)
 	require.Equal(307, res.StatusCode, "valid auth callback should be allowed")
 
@@ -340,8 +344,8 @@ func TestServerAuthCallbackExchangeFailure(t *testing.T) {
 	}
 
 	// Should handle failed code exchange
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
-	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state="+testNonce[:csrfNoncePublicLen]+":google:http://example.com")
+	c := MakeCSRFCookie(req, testNonce)
 	res, _ := doHttpRequest(req, c)
 	assert.Equal(503, res.StatusCode, "auth callback should handle failed code exchange")
 }
@@ -367,10 +371,71 @@ func TestServerAuthCallbackUserFailure(t *testing.T) {
 	}
 
 	// Should handle failed user request
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
-	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state="+testNonce[:csrfNoncePublicLen]+":google:http://example.com")
+	c := MakeCSRFCookie(req, testNonce)
 	res, _ := doHttpRequest(req, c)
 	assert.Equal(503, res.StatusCode, "auth callback should handle failed user request")
+}
+
+func TestServerAuthCallbackPKCE(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	initTestConfig()
+
+	// Start a login flow, and keep what the browser is handed: the CSRF cookie
+	// and the code challenge that goes to the provider
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(307, res.StatusCode, "vanilla request should be redirected")
+
+	loginURL, err := res.Location()
+	require.NoError(err)
+	state := loginURL.Query().Get("state")
+	challenge := loginURL.Query().Get("code_challenge")
+	require.NotEmpty(challenge, "login url should carry a code challenge")
+	assert.Equal("S256", loginURL.Query().Get("code_challenge_method"))
+
+	var csrf *http.Cookie
+	for _, c := range res.Cookies() {
+		if strings.HasPrefix(c.Name, config.CSRFCookieName) {
+			csrf = c
+		}
+	}
+	require.NotNil(csrf)
+	assert.NotContains(state, csrf.Value, "the whole csrf cookie should not be exposed in the state")
+
+	// A provider that binds codes to the challenge it was given
+	server, serverURL := NewPKCEOAuthServer(t, challenge)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/token",
+	}
+	config.Providers.Google.UserURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/userinfo",
+	}
+
+	// An attacker holding a victim's authorization code can still forge a
+	// self-consistent callback by picking their own csrf cookie and a state to
+	// match it, but the verifier we then derive fits no code the provider
+	// issued, so the code is not redeemable
+	forged := strings.Repeat("a", csrfNonceLen)
+	req = newHTTPRequest("GET", "http://example.com/_oauth?code=victim&state="+forged[:csrfNoncePublicLen]+":google:http://example.com")
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, forged))
+	assert.Equal(503, res.StatusCode, "callback for a login flow this server did not start should not redeem the code")
+
+	// Neither does knowing the victim's state, which travels in the clear
+	req = newHTTPRequest("GET", "http://example.com/_oauth?code=victim&state="+url.QueryEscape(state))
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, state[:csrfNoncePublicLen]+strings.Repeat("a", csrfNonceLen-csrfNoncePublicLen)))
+	assert.Equal(503, res.StatusCode, "callback replayed with a guessed csrf cookie should not redeem the code")
+
+	// The browser that started the flow completes it
+	req = newHTTPRequest("GET", "http://example.com/_oauth?code=code&state="+url.QueryEscape(state))
+	res, _ = doHttpRequest(req, csrf)
+	assert.Equal(307, res.StatusCode, "the browser that started the flow should be able to complete it")
 }
 
 func TestServerLogout(t *testing.T) {
@@ -611,6 +676,9 @@ func TestServerRouteQuery(t *testing.T) {
 type OAuthServer struct {
 	t    *testing.T
 	fail bool
+	// challenge, when set, is the PKCE code challenge the token endpoint
+	// requires the presented code_verifier to hash to
+	challenge string
 }
 
 func (s *OAuthServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -620,6 +688,10 @@ func (s *OAuthServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Path == "/token" {
+		if s.challenge != "" && s.challenge != oauth2.S256ChallengeFromVerifier(r.FormValue("code_verifier")) {
+			http.Error(w, "invalid_grant", 400)
+			return
+		}
 		fmt.Fprintf(w, `{"access_token":"123456789"}`)
 	} else if r.URL.Path == "/userinfo" {
 		fmt.Fprint(w, `{
@@ -635,6 +707,15 @@ func (s *OAuthServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func NewOAuthServer(t *testing.T) (*httptest.Server, *url.URL) {
 	handler := &OAuthServer{}
+	server := httptest.NewServer(handler)
+	serverURL, _ := url.Parse(server.URL)
+	return server, serverURL
+}
+
+// NewPKCEOAuthServer returns an OAuth server whose token endpoint only redeems
+// a code against the given PKCE code challenge
+func NewPKCEOAuthServer(t *testing.T, challenge string) (*httptest.Server, *url.URL) {
+	handler := &OAuthServer{t: t, challenge: challenge}
 	server := httptest.NewServer(handler)
 	serverURL, _ := url.Parse(server.URL)
 	return server, serverURL

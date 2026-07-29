@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+
+	"golang.org/x/oauth2"
 )
 
 // Google provider
@@ -55,7 +57,7 @@ func (g *Google) Setup() error {
 }
 
 // GetLoginURL provides the login url for the given redirect uri and state
-func (g *Google) GetLoginURL(redirectURI, state string, forcePrompt bool) string {
+func (g *Google) GetLoginURL(redirectURI, state string, secrets FlowSecrets, forcePrompt bool) string {
 	q := url.Values{}
 	q.Set("client_id", g.ClientID)
 	q.Set("response_type", "code")
@@ -65,6 +67,8 @@ func (g *Google) GetLoginURL(redirectURI, state string, forcePrompt bool) string
 	}
 	q.Set("redirect_uri", redirectURI)
 	q.Set("state", state)
+	q.Set("code_challenge", oauth2.S256ChallengeFromVerifier(secrets.CodeVerifier))
+	q.Set("code_challenge_method", "S256")
 
 	var u url.URL
 	u = *g.LoginURL
@@ -74,13 +78,14 @@ func (g *Google) GetLoginURL(redirectURI, state string, forcePrompt bool) string
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (g *Google) ExchangeCode(redirectURI, code string) (string, error) {
+func (g *Google) ExchangeCode(redirectURI, code string, secrets FlowSecrets) (string, error) {
 	form := url.Values{}
 	form.Set("client_id", g.ClientID)
 	form.Set("client_secret", g.ClientSecret)
 	form.Set("grant_type", "authorization_code")
 	form.Set("redirect_uri", redirectURI)
 	form.Set("code", code)
+	form.Set("code_verifier", secrets.CodeVerifier)
 
 	res, err := http.PostForm(g.TokenURL.String(), form)
 	if err != nil {
@@ -95,7 +100,10 @@ func (g *Google) ExchangeCode(redirectURI, code string) (string, error) {
 }
 
 // GetUser uses the given token and returns a userID located at the json path
-func (g *Google) GetUser(token string) (any, error) {
+//
+// The OIDC nonce is not asserted here: this provider reads the userinfo
+// endpoint with the access token, and there is no ID token to carry a nonce.
+func (g *Google) GetUser(token string, _ FlowSecrets) (any, error) {
 	client := &http.Client{}
 	req, err := http.NewRequest("GET", g.UserURL.String(), nil)
 	if err != nil {

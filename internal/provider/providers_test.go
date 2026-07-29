@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io/ioutil"
 	"net/http"
@@ -12,6 +14,20 @@ import (
 // Utilities
 
 type m = map[string]any
+
+// testSecrets stands in for the flow secrets the tfa package derives from the
+// CSRF cookie
+var testSecrets = FlowSecrets{
+	CodeVerifier: "verifiertest",
+	Nonce:        "noncetest",
+}
+
+// s256 computes a PKCE code challenge, independently of the oauth2 helpers the
+// providers themselves use
+func s256(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
 
 type OAuthServer struct {
 	t    *testing.T

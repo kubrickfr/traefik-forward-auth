@@ -68,7 +68,7 @@ func TestGoogleGetLoginURL(t *testing.T) {
 	}
 
 	// Check url
-	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testSecrets, false))
 	assert.Nil(err)
 	assert.Equal("https", uri.Scheme)
 	assert.Equal("google.com", uri.Host)
@@ -77,12 +77,14 @@ func TestGoogleGetLoginURL(t *testing.T) {
 	// Check query string
 	qs := uri.Query()
 	expectedQs := url.Values{
-		"client_id":     []string{"idtest"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
-		"response_type": []string{"code"},
-		"scope":         []string{"scopetest"},
-		"prompt":        []string{"consent select_account"},
-		"state":         []string{"state"},
+		"client_id":             []string{"idtest"},
+		"redirect_uri":          []string{"http://example.com/_oauth"},
+		"response_type":         []string{"code"},
+		"scope":                 []string{"scopetest"},
+		"prompt":                []string{"consent select_account"},
+		"state":                 []string{"state"},
+		"code_challenge":        []string{s256(testSecrets.CodeVerifier)},
+		"code_challenge_method": []string{"S256"},
 	}
 	assert.Equal(expectedQs, qs)
 }
@@ -95,6 +97,7 @@ func TestGoogleExchangeCode(t *testing.T) {
 		"client_id":     []string{"idtest"},
 		"client_secret": []string{"sectest"},
 		"code":          []string{"code"},
+		"code_verifier": []string{testSecrets.CodeVerifier},
 		"grant_type":    []string{"authorization_code"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
 	}
@@ -116,7 +119,7 @@ func TestGoogleExchangeCode(t *testing.T) {
 		},
 	}
 
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code", testSecrets)
 	assert.Nil(err)
 	assert.Equal("123456789", token)
 }
@@ -141,7 +144,7 @@ func TestGoogleGetUser(t *testing.T) {
 		},
 	}
 
-	userinfo, err := p.GetUser("123456789")
+	userinfo, err := p.GetUser("123456789", testSecrets)
 	assert.Nil(err)
 
 	assert.Equal(m{

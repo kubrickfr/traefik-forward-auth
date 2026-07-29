@@ -283,7 +283,7 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 	c := &http.Cookie{}
 	state := ""
 
-	// Should require 32 char string
+	// Should require 64 char string
 	state = ""
 	c.Value = ""
 	valid, _, _, err := ValidateCSRFCookie(c, state)
@@ -298,9 +298,18 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 		assert.Equal("invalid CSRF cookie value", err.Error())
 	}
 
+	// Should require the public part of the nonce to match
+	state = "abcdefabcdefabcdefabcdefabcdefab:p99:url123"
+	c.Value = testNonce
+	valid, _, _, err = ValidateCSRFCookie(c, state)
+	assert.False(valid)
+	if assert.Error(err) {
+		assert.Equal("CSRF cookie does not match state", err.Error())
+	}
+
 	// Should require provider
 	state = "12345678901234567890123456789012:99"
-	c.Value = "12345678901234567890123456789012"
+	c.Value = testNonce
 	valid, _, _, err = ValidateCSRFCookie(c, state)
 	assert.False(valid)
 	if assert.Error(err) {
@@ -309,7 +318,7 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 
 	// Should allow valid state
 	state = "12345678901234567890123456789012:p99:url123"
-	c.Value = "12345678901234567890123456789012"
+	c.Value = testNonce
 	valid, provider, redirect, err := ValidateCSRFCookie(c, state)
 	assert.True(valid, "valid request should return valid")
 	assert.Nil(err, "valid request should not return an error")
@@ -336,34 +345,64 @@ func TestMakeState(t *testing.T) {
 	assert := assert.New(t)
 
 	redirect := "http://example.com/hello"
+	public := testNonce[:csrfNoncePublicLen]
 
 	// Test with google
 	p := provider.Google{}
-	state := MakeState(redirect, &p, "nonce")
-	assert.Equal("nonce:google:http://example.com/hello", state)
+	state := MakeState(redirect, &p, testNonce)
+	assert.Equal(public+":google:http://example.com/hello", state)
 
 	// Test with OIDC
 	p2 := provider.OIDC{}
-	state = MakeState(redirect, &p2, "nonce")
-	assert.Equal("nonce:oidc:http://example.com/hello", state)
+	state = MakeState(redirect, &p2, testNonce)
+	assert.Equal(public+":oidc:http://example.com/hello", state)
 
 	// Test with Generic OAuth
 	p3 := provider.GenericOAuth{}
-	state = MakeState(redirect, &p3, "nonce")
-	assert.Equal("nonce:generic-oauth:http://example.com/hello", state)
+	state = MakeState(redirect, &p3, testNonce)
+	assert.Equal(public+":generic-oauth:http://example.com/hello", state)
+
+	// The secret part of the nonce must not travel with the state
+	assert.NotContains(state, testNonce[csrfNoncePublicLen:])
 }
 
 func TestAuthNonce(t *testing.T) {
 	assert := assert.New(t)
 	err, nonce1 := Nonce()
 	assert.Nil(err, "error generating nonce")
-	assert.Len(nonce1, 32, "length should be 32 chars")
+	assert.Len(nonce1, 64, "length should be 64 chars")
 
 	err, nonce2 := Nonce()
 	assert.Nil(err, "error generating nonce")
-	assert.Len(nonce2, 32, "length should be 32 chars")
+	assert.Len(nonce2, 64, "length should be 64 chars")
 
 	assert.NotEqual(nonce1, nonce2, "nonce should not be equal")
+}
+
+func TestDeriveFlowSecrets(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	secrets := DeriveFlowSecrets(testNonce)
+
+	// A stateless server has nothing but the CSRF cookie to go on at callback
+	// time, so derivation must be reproducible
+	assert.Equal(secrets, DeriveFlowSecrets(testNonce))
+
+	// RFC 7636 asks for a 43 character verifier from 32 octets of entropy
+	assert.Len(secrets.CodeVerifier, 43)
+
+	// The verifier and the nonce must be independent: the nonce is handed to
+	// the provider in the clear, while the verifier has to stay secret
+	assert.NotEqual(secrets.CodeVerifier, secrets.Nonce)
+
+	// Knowing the public part of the nonce, which is all that an observer of a
+	// state parameter gets, is not enough to derive them
+	assert.NotEqual(secrets, DeriveFlowSecrets(testNonce[:csrfNoncePublicLen]))
+
+	// Neither is knowing the whole nonce without the signing secret
+	config.secretBytes = []byte("another-secret")
+	assert.NotEqual(secrets, DeriveFlowSecrets(testNonce))
 }
 
 func TestAuthCookieDomainMatch(t *testing.T) {
