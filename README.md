@@ -229,6 +229,8 @@ They are parsed in the following precedence order.
 
    For example, if the cookie domain `test.com` has been set, and a request comes in on `app1.test.com`, following authentication the auth cookie will be set for the whole `test.com` domain. As such, if another request is forwarded for authentication from `app2.test.com`, the original cookie will be sent and so the request will be allowed without further authentication.
 
+   When no cookie domain matches the host of the original request, the auth cookie is set without a `Domain` attribute, which makes it host-only: it is sent back for that exact host and not for any of its subdomains.
+
    Beware however, if using cookie domains whilst running multiple instances of traefik/traefik-forward-auth for the same domain, the cookies will clash. You can fix this by using a different `cookie-name` in each host/cluster or by using the same `cookie-secret` in both instances.
 
 - `insecure-cookie`
@@ -270,6 +272,8 @@ They are parsed in the following precedence order.
 - `secret`
 
    Used to sign cookies authentication, should be a random (e.g. `openssl rand -hex 16`)
+
+   Cookies are signed with HS256, so the secret should be at least 32 characters long; a shorter one is accepted but warned about at startup.
 
 - `rules`
 
