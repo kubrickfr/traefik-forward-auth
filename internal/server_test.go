@@ -702,8 +702,19 @@ func TestRedactedURI(t *testing.T) {
 	assert.Equal("/api/v2/torrents/info?filter=all", redactedURI("/api/v2/torrents/info?filter=all"))
 	assert.Equal("/foo", redactedURI("/foo"))
 
-	// An unparseable URI could hide anything, so none of it is logged.
-	assert.Equal(redactedPlaceholder, redactedURI("%zz"))
+	// The rest of the query is preserved byte-for-byte, not re-encoded: the
+	// state parameter must stay readable in the log.
+	assert.Equal(
+		"/_oauth?code="+redactedPlaceholder+"&state=abc:oidc:https://qbt.example.com/",
+		redactedURI("/_oauth?code=4/P7q7W91a&state=abc:oidc:https://qbt.example.com/"),
+	)
+
+	// A malformed query is still redacted; this does not depend on url.Parse.
+	assert.NotContains(redactedURI("/cb?code=abc%zz"), "abc%zz")
+	assert.Equal("%zz", redactedURI("%zz"), "no query, nothing to redact")
+
+	// Valueless and repeated parameters are handled without corrupting the URI.
+	assert.Equal("/cb?flag&code="+redactedPlaceholder, redactedURI("/cb?flag&code=x"))
 }
 
 func TestLoggerDoesNotLogCredentials(t *testing.T) {
