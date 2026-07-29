@@ -177,6 +177,21 @@ func TestServerAuthHandlerValid(t *testing.T) {
 	assert.Equal([]string{"test@example.com"}, users, "X-Forwarded-User header should match user")
 }
 
+func TestServerAuthHandlerMissingInfoField(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["default"].AuthRule = "Regexp(`email`, `^.+@example.com$`)"
+
+	// A token issued before a field was added to "info-fields" does not carry
+	// it - the auth rule referencing it must fail closed
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	c, err := MakeCookie(req, m{"name": "test"})
+	assert.NoError(err)
+
+	res, _ := doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode, "token missing a referenced field should not be authorised")
+}
+
 func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
