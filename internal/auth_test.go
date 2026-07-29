@@ -131,6 +131,14 @@ func TestAuthValidateRedirect(t *testing.T) {
 	}
 
 	_, err = ValidateRedirect(
+		newRedirectRequest("http://app.example.com/_oauth?state=123"),
+		"http://evilexample.com/profile",
+	)
+	if assert.Error(err) {
+		assert.Equal(errStr, err.Error(), "Should not allow redirect to domain merely ending with the cookie domain")
+	}
+
+	_, err = ValidateRedirect(
 		newRedirectRequest("http://auth.example.com/_oauth?state=123"),
 		"http://app.example.com/profile",
 	)

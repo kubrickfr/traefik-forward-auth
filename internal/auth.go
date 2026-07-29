@@ -68,9 +68,9 @@ func ValidateRedirect(r *http.Request, redirect string) (*url.URL, error) {
 
 	// If we're using an auth domain?
 	if use, base, _ := useAuthDomain(r); use {
-		// If we are using an auth domain, they redirect must share a common
-		// suffix with the requested redirect
-		if !strings.HasSuffix(redirectURL.Host, base) {
+		// If we are using an auth domain, the redirect must be the cookie domain
+		// itself or one of its subdomains
+		if !CookieDomainMatch(base, redirectURL.Host) {
 			return nil, errors.New("redirect host does not match any expected hosts (should match cookie domain when using auth host)")
 		}
 	} else {
