@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/samber/lo"
@@ -447,31 +448,57 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 	}).Debug("Set CSRF cookie and redirected to provider login url")
 }
 
-// redactedURI removes credential-bearing query parameters so that a request URI
-// can safely be logged. The OAuth authorization code arrives as a query
-// parameter on the callback URL, so logging the URI verbatim writes a live
-// credential to the log.
-func redactedURI(uri string) string {
-	u, err := url.Parse(uri)
-	if err != nil {
-		// Without a parse we cannot tell what the string contains, so do not log it.
-		return redactedPlaceholder
-	}
+// redactedURI replaces the values of credential-bearing query parameters so
+// that a request URI can safely be logged. The OAuth authorization code arrives
+// as a query parameter on the callback URL, so logging the URI verbatim writes
+// a live credential to the log.
+//
+// Everything else is copied through byte-for-byte rather than being re-encoded,
+// so the logged URI still looks like the one that arrived. Re-encoding via
+// url.Values would percent-escape the placeholder and rewrite untouched
+// parameters, which makes the log harder to read than the raw request.
+// sensitiveQueryParams are the query parameters whose values are credentials.
+var sensitiveQueryParams = []string{"code", "access_token", "id_token"}
 
-	query := u.Query()
-	var found bool
-	for _, key := range []string{"code", "access_token", "id_token"} {
-		if query.Has(key) {
-			query.Set(key, redactedPlaceholder)
-			found = true
-		}
-	}
-	if !found {
+func redactedURI(uri string) string {
+	head, rawQuery, hasQuery := strings.Cut(uri, "?")
+	if !hasQuery {
 		return uri
 	}
 
-	u.RawQuery = query.Encode()
-	return u.String()
+	var b strings.Builder
+	b.Grow(len(uri))
+	b.WriteString(head)
+	b.WriteByte('?')
+
+	for i, pair := range strings.Split(rawQuery, "&") {
+		if i > 0 {
+			b.WriteByte('&')
+		}
+
+		key, _, hasValue := strings.Cut(pair, "=")
+		if !hasValue {
+			b.WriteString(pair)
+			continue
+		}
+
+		// Parameter names are case-sensitive, and OAuth spells these lower-case.
+		decodedKey, err := url.QueryUnescape(key)
+		if err != nil {
+			decodedKey = key
+		}
+
+		if !slices.Contains(sensitiveQueryParams, decodedKey) {
+			b.WriteString(pair)
+			continue
+		}
+
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(redactedPlaceholder)
+	}
+
+	return b.String()
 }
 
 // cookieNames lists the names of the request's cookies. Values are deliberately
