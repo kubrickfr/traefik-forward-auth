@@ -7,15 +7,21 @@ on:
 
   pull_request:
 
+# Least privilege by default; jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
 jobs:
 
   test:
     name: Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-    - uses: actions/setup-go@v5
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
       with:
         go-version-file: "./go.mod"
 
@@ -24,3 +30,46 @@ jobs:
     - run: go build -v ./...
 
     - run: go test -v ./...
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # The full history is needed so that the merge base with the target
+      # branch can be computed (see --new-from-merge-base below).
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: "./go.mod"
+
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.12.2
+          # The existing code predates this linter and still trips it in a
+          # number of places, so only code touched by the pull request is
+          # checked. The backlog is tracked separately; nothing is disabled.
+          args: --new-from-merge-base=origin/${{ github.base_ref || github.ref_name }}
+
+  govulncheck:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: "./go.mod"
+
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+
+      # Exits non-zero only when a vulnerable symbol is actually reachable from
+      # our code; advisories against modules we merely require are reported but
+      # do not fail the build.
+      - run: govulncheck ./...

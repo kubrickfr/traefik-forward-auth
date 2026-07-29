@@ -1,0 +1,23 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  # The "standard" set is errcheck, govet, ineffassign, staticcheck and unused.
+  default: standard
+  enable:
+    - gosec
+  settings:
+    gosec:
+      excludes:
+        # G104 duplicates errcheck, which is already part of the standard set.
+        - G104
+  exclusions:
+    rules:
+      # Tests deliberately ignore errors from helpers and construct requests
+      # from constant strings, which trips gosec without telling us anything.
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - gosec
