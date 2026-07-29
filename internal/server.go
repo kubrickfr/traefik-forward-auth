@@ -10,16 +10,13 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/traPtitech/traefik-forward-auth/internal/authrule"
 	"github.com/traPtitech/traefik-forward-auth/internal/provider"
+	"github.com/traPtitech/traefik-forward-auth/internal/routerule"
 	"github.com/traPtitech/traefik-forward-auth/internal/token"
-	"github.com/traefik/traefik/v3/pkg/middlewares/requestdecorator"
-	mux "github.com/traefik/traefik/v3/pkg/muxer/http"
 )
 
 // Server contains router and handler methods
 type Server struct {
-	muxer *mux.Muxer
-	// reqDecorator is necessary for the Host matcher
-	reqDecorator *requestdecorator.RequestDecorator
+	muxer *routerule.Muxer
 }
 
 // NewServer creates a new server object and builds router
@@ -36,21 +33,23 @@ func escapeNewlines(data string) string {
 }
 
 func (s *Server) buildRoutes() {
+	routerule.SetLogger(func(format string, args ...any) {
+		log.Warnf(format, args...)
+	})
+
 	var err error
-	s.muxer, err = mux.NewMuxer()
+	s.muxer, err = routerule.NewMuxer()
 	if err != nil {
 		log.Fatal(err)
 	}
-	s.reqDecorator = requestdecorator.New(nil)
 
 	// Let's build a router
-	const syntax = "v3"
 	for name, rule := range config.Rules {
 		// err should not occur because rule is validated beforehand
-		priority := lo.Ternary(rule.Priority == 0, len(rule.RouteRule), rule.Priority)
+		priority := lo.Ternary(rule.Priority == 0, routerule.GetRulePriority(rule.RouteRule), rule.Priority)
 		authPred := lo.Must(authrule.NewAuthRule(rule.AuthRule, config.InfoFields))
 		handler := s.Handler(rule.Action, config.Provider, name, authPred)
-		lo.Must0(s.muxer.AddRoute(rule.RouteRule, syntax, priority, handler))
+		lo.Must0(s.muxer.AddRoute(rule.RouteRule, priority, handler))
 	}
 }
 
@@ -70,7 +69,7 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Pass to mux
-	s.reqDecorator.ServeHTTP(w, r, s.muxer.ServeHTTP)
+	s.muxer.ServeHTTP(w, r)
 }
 
 func (s *Server) Handler(action, providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
