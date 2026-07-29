@@ -39,7 +39,7 @@ func serve() {
 	http.HandleFunc("/", server.RootHandler)
 
 	// Start
-	log.WithField("config", cfg).Debug("Starting with config")
+	log.WithField("config", cfg.Redacted()).Debug("Starting with config")
 	log.Infof("Listening on :%d", cfg.Port)
 	log.Info(http.ListenAndServe(fmt.Sprintf(":%d", cfg.Port), nil))
 }
