@@ -36,11 +36,13 @@ func escapeNewlines(data string) string {
 }
 
 func (s *Server) buildRoutes() {
-	var err error
-	s.muxer, err = mux.NewMuxer()
+	// Traefik v3.4 moved rule parsing out of the muxer and into a separate
+	// parser, which the muxer is now constructed with.
+	parser, err := mux.NewSyntaxParser()
 	if err != nil {
 		log.Fatal(err)
 	}
+	s.muxer = mux.NewMuxer(parser)
 	s.reqDecorator = requestdecorator.New(nil)
 
 	// Let's build a router
