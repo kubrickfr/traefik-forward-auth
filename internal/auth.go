@@ -145,6 +145,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  expires,
 	}, nil
 }
@@ -158,6 +159,7 @@ func ClearCookie(r *http.Request) *http.Cookie {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
 }
@@ -171,6 +173,10 @@ func buildCSRFCookieName(nonce string) string {
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
 // That's because some CSRF cookies may belong to auth flows that don't complete
 // and thus may not get cleared by ClearCookie.
+//
+// Note also, SameSite has to stay "lax": the provider sends the user back to
+// the callback path with a top level cross-site GET, and the cookie has to be
+// sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
 		Name:     buildCSRFCookieName(nonce),
@@ -179,6 +185,7 @@ func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * 1),
 	}
 }
@@ -192,6 +199,7 @@ func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
 }
