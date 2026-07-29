@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -381,6 +383,40 @@ info-fields:
 		c, err := NewConfig(tmpConfigFile)
 		assert.NoError(t, err)
 		assert.Equal(t, []string{"test-field"}, c.InfoFields)
+	})
+}
+
+func TestConfigWeakSecret(t *testing.T) {
+	configWithSecret := func(secret string) string {
+		return "secret: " + secret + `
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+`
+	}
+
+	t.Run("short secret warns", func(t *testing.T) {
+		hook := test.NewGlobal()
+		defer hook.Reset()
+
+		_, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret("very-secret")))
+		require.NoError(t, err)
+
+		entries := hook.AllEntries()
+		require.Len(t, entries, 1)
+		assert.Equal(t, logrus.WarnLevel, entries[0].Level)
+		assert.Contains(t, entries[0].Message, "\"secret\" is only 11 bytes long")
+	})
+
+	t.Run("long enough secret does not warn", func(t *testing.T) {
+		hook := test.NewGlobal()
+		defer hook.Reset()
+
+		_, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret(strings.Repeat("a", minSecretLength))))
+		require.NoError(t, err)
+
+		assert.Empty(t, hook.AllEntries())
 	})
 }
 

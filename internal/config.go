@@ -9,12 +9,18 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	"github.com/traPtitech/traefik-forward-auth/internal/authrule"
 	"github.com/traPtitech/traefik-forward-auth/internal/provider"
 )
 
 var config *Config
+
+// minSecretLength is the shortest "secret" that does not get warned about.
+// Auth cookies are signed with HS256, for which RFC 7518 section 3.2 requires
+// a key of at least the size of the hash output, that is 256 bits.
+const minSecretLength = 32
 
 // Config holds the runtime application config
 type Config struct {
@@ -145,6 +151,14 @@ func (c *Config) setup() error {
 	// Check for showstopper errors
 	if len(c.Secret) == 0 {
 		return errors.New("\"secret\" option must be set")
+	}
+
+	// Warn, but keep running, on a secret too weak for the signature it backs
+	if len(c.Secret) < minSecretLength {
+		logrus.Warnf("\"secret\" is only %d bytes long. Auth cookies are signed with HS256, "+
+			"so a short or guessable secret can be recovered offline from a single captured "+
+			"cookie, after which anyone can mint cookies for any user. Use at least %d random bytes.",
+			len(c.Secret), minSecretLength)
 	}
 
 	// Field transformations
