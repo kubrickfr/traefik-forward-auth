@@ -231,12 +231,19 @@ func TestAuthMakeCookie(t *testing.T) {
 	_, err = token.VerifyToken(c.Value, config.secretBytes)
 	assert.Nil(err, "should generate valid cookie")
 	assert.Equal("/", c.Path)
-	assert.Equal("app.example.com", c.Domain)
+	assert.Equal("", c.Domain, "cookie should be host-only when no cookie domain matches")
 	assert.True(c.Secure)
 	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 
 	expires := time.Now().Local().Add(config.lifetimeDuration)
 	assert.WithinDuration(expires, c.Expires, 10*time.Second)
+
+	// With a matching cookie domain
+	config.CookieDomains = []CookieDomain{"example.com"}
+	c, err = MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal("example.com", c.Domain, "cookie should be scoped to the matching cookie domain")
+	config.CookieDomains = nil
 
 	config.CookieName = "testname"
 	config.InsecureCookie = true
@@ -302,6 +309,16 @@ func TestAuthClearCookie(t *testing.T) {
 	assert.Equal("/", c.Path)
 	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 	assert.True(c.Expires.Before(time.Now()), "cleared cookie should have expired")
+
+	// Clearing must use the same scope as MakeCookie, or it clears nothing
+	made, err := MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal(made.Domain, c.Domain)
+
+	config.CookieDomains = []CookieDomain{"example.com"}
+	made, err = MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal(made.Domain, ClearCookie(r).Domain)
 }
 
 func TestAuthValidateCSRFCookie(t *testing.T) {

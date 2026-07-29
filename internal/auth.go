@@ -264,8 +264,16 @@ func Nonce() (error, string) {
 }
 
 // Cookie domain
+//
+// Returns an empty string when no configured cookie domain matches, so that
+// the cookie is left host-only. Setting Domain to the bare request host
+// instead would turn it into a domain cookie, sent to every subdomain of the
+// requested host as well.
 func cookieDomain(requestHost string) string {
-	_, domain := config.matchCookieDomains(requestHost)
+	match, domain := config.matchCookieDomains(requestHost)
+	if !match {
+		return ""
+	}
 	return domain
 }
 
