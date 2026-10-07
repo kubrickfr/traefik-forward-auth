@@ -159,6 +159,34 @@ func TestServerAuthHandlerExpired(t *testing.T) {
 	assert.Equal("/o/oauth2/auth", fwd.Path, "request with expired cookie should be redirected to google")
 }
 
+func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Up to the threshold, existing csrf cookies should be left alone
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	addCSRFCookies(req, maxCSRFCookies)
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+
+	cleared, set := splitCSRFCookies(res)
+	assert.Len(cleared, 0, "csrf cookies should not be purged at the threshold")
+	assert.Len(set, 1, "a new csrf cookie should be set")
+
+	// Past the threshold, every csrf cookie should be cleared, and only those
+	req = newHTTPRequest("GET", "http://example.com/foo")
+	addCSRFCookies(req, maxCSRFCookies+1)
+	req.AddCookie(&http.Cookie{Name: "unrelated", Value: "1"})
+	req.AddCookie(&http.Cookie{Name: "x" + config.CSRFCookieName + "_stale", Value: "1"})
+	res, _ = doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+
+	cleared, set = splitCSRFCookies(res)
+	assert.Len(cleared, maxCSRFCookies+1, "all csrf cookies should be purged past the threshold")
+	assert.Len(set, 1, "a new csrf cookie should still be set")
+	assert.Len(res.Cookies(), len(cleared)+len(set), "only csrf cookies should be modified")
+}
+
 func TestServerAuthHandlerValid(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
@@ -665,6 +693,33 @@ func doHttpRequest(r *http.Request, c *http.Cookie) (*http.Response, string) {
 	// }
 
 	return res, string(body)
+}
+
+// addCSRFCookies adds n csrf cookies to a request, mimicking the ones left
+// behind by auth flows that were started but never completed.
+func addCSRFCookies(r *http.Request, n int) {
+	for i := range n {
+		r.AddCookie(&http.Cookie{
+			Name:  fmt.Sprintf("%s_stale%d", config.CSRFCookieName, i),
+			Value: "01234567890123456789012345678901",
+		})
+	}
+}
+
+// splitCSRFCookies partitions the csrf cookies set by a response into those
+// being cleared (empty value, expiry in the past) and those being set.
+func splitCSRFCookies(res *http.Response) (cleared, set []*http.Cookie) {
+	for _, c := range res.Cookies() {
+		if !isCSRFCookie(c.Name) {
+			continue
+		}
+		if c.Value == "" && c.Expires.Before(time.Now()) {
+			cleared = append(cleared, c)
+		} else {
+			set = append(set, c)
+		}
+	}
+	return
 }
 
 func newHTTPRequest(method, target string) *http.Request {

@@ -384,6 +384,17 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 	}
 }
 
+// maxCSRFCookies is the number of CSRF cookies a request may already carry
+// before authRedirect purges them all.
+//
+// Each auth flow gets its own uniquely named CSRF cookie, so that concurrent
+// flows (e.g. several tabs) do not clobber each other's. Flows that never
+// complete (background reloads, prefetches, ...) leave theirs behind for its
+// full 1h lifetime though, and enough of them make the Cookie header too large
+// for the servers it is sent to. The threshold bounds that accumulation while
+// still permitting a reasonable number of concurrent logins.
+const maxCSRFCookies = 5
+
 func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *http.Request, p provider.Provider, returnUrl string, allowPrompt bool) {
 	// Error indicates no cookie, generate nonce
 	err, nonce := Nonce()
@@ -393,12 +404,17 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 		return
 	}
 
-	// clean existing CSRF cookie
-	for _, v := range r.Cookies() {
-		if strings.Contains(v.Name, config.CSRFCookieName) {
+	// Purge accumulated CSRF cookies once past the threshold
+	csrfCookies := lo.Filter(r.Cookies(), func(c *http.Cookie, _ int) bool {
+		return isCSRFCookie(c.Name)
+	})
+	if len(csrfCookies) > maxCSRFCookies {
+		for _, v := range csrfCookies {
 			http.SetCookie(w, ClearCSRFCookie(r, v))
 		}
+		logger.WithField("count", len(csrfCookies)).Debug("Purged accumulated CSRF cookies")
 	}
+
 	// Set the CSRF cookie
 	csrf := MakeCSRFCookie(r, nonce)
 	http.SetCookie(w, csrf)
