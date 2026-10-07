@@ -166,6 +166,11 @@ func buildCSRFCookieName(nonce string) string {
 	return config.CSRFCookieName + "_" + nonce[:6]
 }
 
+// isCSRFCookie reports whether a cookie name is one built by buildCSRFCookieName
+func isCSRFCookie(name string) bool {
+	return strings.HasPrefix(name, config.CSRFCookieName+"_")
+}
+
 // MakeCSRFCookie makes a csrf cookie (used during login only)
 //
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
