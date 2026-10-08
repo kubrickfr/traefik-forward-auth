@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
@@ -480,7 +481,7 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 		readings, ok := backendPathViews(r)
 		if !ok {
 			s.logger(r, "Root", "none", "Rejecting request").
-				WithField("path", escapeNewlines(r.URL.EscapedPath())).
+				WithField("path", logValue(r.URL.EscapedPath())).
 				Warn("Rejecting request whose path has too many readings")
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
@@ -491,9 +492,9 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 			if hasDotSegment(reading.path) {
 				s.logger(r, "Root", "none", "Rejecting request").
 					WithFields(logrus.Fields{
-						"path":         escapeNewlines(r.URL.Path),
+						"path":         logValue(r.URL.Path),
 						"view":         reading.steps,
-						"decoded_path": escapeNewlines(reading.path),
+						"decoded_path": logValue(reading.path),
 					}).
 					Warn("Rejecting request with a dot segment in its path")
 				http.Error(w, "Bad Request", http.StatusBadRequest)
@@ -504,9 +505,9 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 			if viewIndex, _ := s.muxer.Match(routingView(r, reading.path)); viewIndex != index {
 				s.logger(r, "Root", "none", "Rejecting request").
 					WithFields(logrus.Fields{
-						"path":         escapeNewlines(r.URL.EscapedPath()),
+						"path":         logValue(r.URL.EscapedPath()),
 						"view":         reading.steps,
-						"decoded_path": escapeNewlines(reading.path),
+						"decoded_path": logValue(reading.path),
 					}).
 					Warn("Rejecting request whose decoded path matches another rule")
 				http.Error(w, "Bad Request", http.StatusBadRequest)
@@ -1027,16 +1028,69 @@ func cookieNames(r *http.Request) []string {
 	return names
 }
 
+// maxLoggedURILen bounds how much of a value taken from the request, such as
+// the forwarded URI, a log field holds, so that no log line grows with the
+// request: Go's HTTP server accepts up to 1 MiB of headers by default. A
+// callback URI, credentials and all, is well within it.
+const maxLoggedURILen = 2048
+
+// truncateForLog cuts s to at most maxLoggedURILen bytes, at a rune boundary,
+// and returns what it keeps with a note of how many bytes it cut, or s itself
+// and an empty note if it did not have to cut.
+func truncateForLog(s string) (kept, note string) {
+	if len(s) <= maxLoggedURILen {
+		return s, ""
+	}
+	n := maxLoggedURILen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n], fmt.Sprintf("...[truncated %d bytes]", len(s)-n)
+}
+
+// logValue returns s, taken from the request, fit for a log field: bounded in
+// length, and with newlines stripped.
+func logValue(s string) string {
+	kept, note := truncateForLog(s)
+	return escapeNewlines(kept) + note
+}
+
+// logValueTail is logValue for a value whose end matters most: it keeps the
+// last maxLoggedURILen bytes, at a rune boundary, and notes the cut at the
+// start. The right-most entries of X-Forwarded-For are those added by the
+// proxies in front of the gateway, the left-most are the client's to forge,
+// so keeping the start would let a client pad the header to push its address
+// out of the log.
+func logValueTail(s string) string {
+	if len(s) <= maxLoggedURILen {
+		return escapeNewlines(s)
+	}
+	n := len(s) - maxLoggedURILen
+	for n < len(s) && !utf8.RuneStart(s[n]) {
+		n++
+	}
+	return fmt.Sprintf("[truncated %d bytes]...", n) + escapeNewlines(s[n:])
+}
+
+// logURI is logValue for a URI, with its credentials redacted. Truncating
+// first bounds the work, and cannot reveal a credential: a value cut short is
+// still a value, and redacted as such. The note comes last, so that it is
+// not taken for part of a value and redacted with it.
+func logURI(uri string) string {
+	kept, note := truncateForLog(uri)
+	return redactedURI(escapeNewlines(kept)) + note
+}
+
 func (s *Server) logger(r *http.Request, handler, rule, msg string) *logrus.Entry {
 	// Create logger
 	logger := log.WithFields(logrus.Fields{
 		"handler":   handler,
 		"rule":      rule,
-		"method":    escapeNewlines(r.Header.Get("X-Forwarded-Method")),
-		"proto":     escapeNewlines(r.Header.Get("X-Forwarded-Proto")),
-		"host":      escapeNewlines(r.Header.Get("X-Forwarded-Host")),
-		"uri":       redactedURI(escapeNewlines(r.Header.Get("X-Forwarded-Uri"))),
-		"source_ip": escapeNewlines(strings.Join(r.Header.Values("X-Forwarded-For"), ", ")),
+		"method":    logValue(r.Header.Get("X-Forwarded-Method")),
+		"proto":     logValue(r.Header.Get("X-Forwarded-Proto")),
+		"host":      logValue(r.Header.Get("X-Forwarded-Host")),
+		"uri":       logURI(r.Header.Get("X-Forwarded-Uri")),
+		"source_ip": logValueTail(strings.Join(r.Header.Values("X-Forwarded-For"), ", ")),
 	})
 
 	// Log request

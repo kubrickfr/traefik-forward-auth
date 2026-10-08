@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
@@ -2651,4 +2652,72 @@ func TestLoggerDoesNotLogCredentials(t *testing.T) {
 		"the auth cookie is a bearer credential and must not be logged")
 	assert.Contains(rendered, config.CookieName,
 		"cookie names are still logged, only the values are withheld")
+}
+
+func TestLoggerBoundsRequestValues(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	uriLogged := func(uri string) string {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		v, ok := NewServer().logger(req, "Test", "none", "Testing").Data["uri"].(string)
+		require.True(t, ok, "uri field should be a string")
+		return v
+	}
+
+	// A callback URI is logged whole, with its code redacted
+	callback := "/_oauth?state=" + strings.Repeat("s", 64) + ":google:https://example.com/x&code=4/0AeanS0b-live-code"
+	logged := uriLogged(callback)
+	assert.NotContains(logged, "live-code")
+	assert.Contains(logged, "code="+redactedPlaceholder)
+	assert.NotContains(logged, "truncated")
+
+	// A 10 KiB URI is cut to maxLoggedURILen bytes, and says by how much
+	long := "/public/" + strings.Repeat("a", 10<<10-len("/public/"))
+	logged = uriLogged(long)
+	assert.Equal(long[:maxLoggedURILen]+fmt.Sprintf("...[truncated %d bytes]", len(long)-maxLoggedURILen), logged)
+
+	// Cut inside a credential, what is left of it is still redacted, and the
+	// note is not taken for part of it
+	secret := strings.Repeat("k", 4<<10)
+	logged = uriLogged("/_oauth?state=" + strings.Repeat("s", maxLoggedURILen-50) + "&code=" + secret)
+	assert.NotContains(logged, "kkkk")
+	assert.Contains(logged, "&code="+redactedPlaceholder+"...[truncated ")
+
+	// Cut at a rune boundary
+	logged = uriLogged("/" + strings.Repeat("a", maxLoggedURILen-2) + "é" + strings.Repeat("a", 100))
+	kept, _, _ := strings.Cut(logged, "...[truncated ")
+	assert.True(utf8.ValidString(kept), "the kept part should be valid UTF-8")
+	assert.Len(kept, maxLoggedURILen-1)
+
+	// The source IP keeps its right-most entries, those of the proxies in
+	// front of the gateway, however much a client pads the header
+	padded := newHTTPRequest("GET", "http://example.com/")
+	padded.Header.Set("X-Forwarded-For", strings.Repeat("10.0.0.1, ", 1000)+"198.51.100.7")
+	padded.Header.Add("X-Forwarded-For", "203.0.113.9")
+	sourceIP, ok := NewServer().logger(padded, "Test", "none", "Testing").Data["source_ip"].(string)
+	require.True(t, ok, "source_ip field should be a string")
+	assert.True(strings.HasPrefix(sourceIP, "[truncated "), "source_ip should say it was cut: %.40q", sourceIP)
+	assert.True(strings.HasSuffix(sourceIP, "198.51.100.7, 203.0.113.9"), "source_ip should keep its end")
+	_, keptTail, _ := strings.Cut(sourceIP, "]...")
+	assert.Len(keptTail, maxLoggedURILen)
+
+	// RootHandler's own fields are bounded too
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+	req := newHTTPRequest("GET", "http://example.com/")
+	req.Header.Set("X-Forwarded-Uri", "/public/../"+strings.Repeat("a", 6<<10))
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(400, res.StatusCode)
+	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
+		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
+	})
+	require.Len(t, entries, 1)
+	for _, field := range []string{"uri", "path", "decoded_path"} {
+		v, ok := entries[0].Data[field].(string)
+		require.True(t, ok, "%s field should be a string", field)
+		assert.LessOrEqual(len(v), maxLoggedURILen+len("...[truncated 99999 bytes]"), "%s field should be bounded", field)
+		assert.Contains(v, "...[truncated ", "%s field should say it was cut", field)
+	}
 }
