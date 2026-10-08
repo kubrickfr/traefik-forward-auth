@@ -72,13 +72,13 @@ providers:
 		"callback": {
 			Action:    "callback",
 			RouteRule: "Path(`/_oauth`)",
-			Priority:  1,
+			Priority:  builtinRoutePriority,
 			AuthRule:  "True()",
 		},
 		"health": {
 			Action:    "allow",
 			RouteRule: "!HeaderRegexp(`X-Forwarded-Host`, `.+`) && Path(`/healthz`)",
-			Priority:  1,
+			Priority:  builtinRoutePriority,
 			AuthRule:  "True()",
 		},
 	}, c.Rules)
@@ -314,6 +314,90 @@ headers:
 				Source: "email",
 			},
 		}, c.Headers)
+	})
+
+	configWithRules := func(rules string) string {
+		return `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+` + rules
+	}
+
+	t.Run("overridden default rule is ranked by its length", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithRules(`
+  default:
+    action: soft-auth
+`)))
+		require.NoError(t, err)
+
+		assert.Equal(t, &Rule{
+			Action:    "soft-auth",
+			RouteRule: "PathPrefix(`/`)",
+			Priority:  0,
+			AuthRule:  "True()",
+		}, c.Rules["default"], "an overridden default rule should not get the built-in priority")
+		assert.Equal(t, len("PathPrefix(`/`)"), c.Rules["default"].routePriority(),
+			"an overridden default rule should be routed at the length of its route-rule, as any other rule")
+		assert.Equal(t, builtinRoutePriority, c.Rules["callback"].routePriority(),
+			"the built-in callback rule should outrank it")
+		assert.Equal(t, builtinRoutePriority, c.Rules["health"].routePriority(),
+			"the built-in health rule should outrank it")
+	})
+
+	t.Run("overridden callback and health rules are ranked by their length", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithRules(`
+  callback:
+    action: callback
+    route-rule: `+"Path(`/_oauth`) && Method(`GET`)"+`
+  health:
+    action: allow
+    route-rule: `+"Path(`/healthz`)"+`
+`)))
+		require.NoError(t, err)
+
+		assert.Equal(t, 0, c.Rules["callback"].Priority, "an overridden callback rule should not get the built-in priority")
+		assert.Equal(t, len("Path(`/_oauth`) && Method(`GET`)"), c.Rules["callback"].routePriority(),
+			"an overridden callback rule should be routed at the length of its route-rule, as any other rule")
+		assert.Equal(t, 0, c.Rules["health"].Priority, "an overridden health rule should not get the built-in priority")
+		assert.Equal(t, len("Path(`/healthz`)"), c.Rules["health"].routePriority(),
+			"an overridden health rule should be routed at the length of its route-rule, as any other rule")
+		assert.Equal(t, -10000, c.Rules["default"].Priority, "the built-in default rule should still be added")
+	})
+
+	t.Run("overridden built-in rules keep an explicit priority", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithRules(`
+  default:
+    action: soft-auth
+    priority: 5
+  callback:
+    action: callback
+    route-rule: `+"Path(`/_oauth`)"+`
+    priority: 100
+  health:
+    action: allow
+    route-rule: `+"Path(`/healthz`)"+`
+    priority: -1
+`)))
+		require.NoError(t, err)
+
+		assert.Equal(t, 5, c.Rules["default"].routePriority())
+		assert.Equal(t, 100, c.Rules["callback"].routePriority())
+		assert.Equal(t, -1, c.Rules["health"].routePriority())
+	})
+
+	t.Run("other rules keep the route rule length as default priority", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithRules(`
+  callbacks:
+    action: soft-auth
+`)))
+		require.NoError(t, err)
+
+		assert.Equal(t, 0, c.Rules["callbacks"].Priority, "only the built-in names should get a built-in priority")
+		assert.Equal(t, len("PathPrefix(`/`)"), c.Rules["callbacks"].routePriority())
 	})
 }
 

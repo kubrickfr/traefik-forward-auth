@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/viper"
 	"github.com/traPtitech/traefik-forward-auth/internal/authrule"
 	"github.com/traPtitech/traefik-forward-auth/internal/provider"
+	"github.com/traPtitech/traefik-forward-auth/internal/routerule"
 )
 
 var config *Config
@@ -200,33 +201,17 @@ func (c *Config) setup() error {
 		return err
 	}
 
-	// Add default rules
+	// Add the built-in rules the operator has not defined. A rule the
+	// operator defines under one of their names replaces the built-in one,
+	// priority included: like any rule of the operator's, it is ranked by the
+	// length of its route-rule unless it sets a priority, so that no rule
+	// takes precedence for its name alone.
 	if c.Rules == nil {
 		c.Rules = make(map[string]*Rule)
 	}
-	if _, ok := c.Rules["default"]; !ok {
-		c.Rules["default"] = &Rule{
-			Action:    "auth",
-			RouteRule: "",
-			Priority:  -10000,
-			AuthRule:  "",
-		}
-	}
-	if _, ok := c.Rules["callback"]; !ok {
-		c.Rules["callback"] = &Rule{
-			Action:    "callback",
-			RouteRule: fmt.Sprintf("Path(`%s`)", c.CallbackPath),
-			Priority:  1,
-			AuthRule:  "",
-		}
-	}
-	if _, ok := c.Rules["health"]; !ok {
-		c.Rules["health"] = &Rule{
-			Action: "allow",
-			// No overlay
-			RouteRule: "!HeaderRegexp(`X-Forwarded-Host`, `.+`) && Path(`/healthz`)",
-			Priority:  1,
-			AuthRule:  "",
+	for name, builtin := range c.builtinRules() {
+		if _, ok := c.Rules[name]; !ok {
+			c.Rules[name] = builtin
 		}
 	}
 
@@ -261,6 +246,57 @@ func (c *Config) setup() error {
 	}
 
 	return nil
+}
+
+// builtinRoutePriority is the priority of the built-in "callback" and
+// "health" rules, see builtinRules. It is above the length of any route-rule
+// short of 1 MiB, which is the priority of every rule that sets none, so that
+// they win on their paths over any rule of the operator's that does not set
+// a higher one.
+//
+// Below them, a rule that matches the callback path would take the
+// provider's redirect back, and every login would loop back to the
+// provider: an "allow" rule on PathPrefix(`/`) at priority 100, say, or an
+// overridden "default" rule, which without a priority of -10000 ranks by
+// its length, 15 for PathPrefix(`/`), as any other rule does. The health
+// rule only matches requests made to the gateway itself, without
+// X-Forwarded-Host, so its precedence takes nothing from forwarded ones.
+//
+// It is only ever the priority of a built-in rule: a rule the operator
+// defines, under one of these names or any other, gets the priority it
+// sets, or the length of its route-rule, since the precedence that suits
+// the narrow route-rules of the built-in rules would let a broad one
+// outrank every other rule.
+const builtinRoutePriority = 1 << 20
+
+// builtinRules returns the rules the gateway defines unless the operator
+// does, by name: a catch-all "default" rule that authenticates, at the lowest
+// priority, the "callback" rule on the callback path, and the "health" rule,
+// which answers Traefik's health checks, made without X-Forwarded-Host, both
+// at builtinRoutePriority. A rule the operator defines under one of these
+// names replaces the built-in one, priority included.
+func (c *Config) builtinRules() map[string]*Rule {
+	return map[string]*Rule{
+		"default": {
+			Action:    "auth",
+			RouteRule: "",
+			Priority:  -10000,
+			AuthRule:  "",
+		},
+		"callback": {
+			Action:    "callback",
+			RouteRule: fmt.Sprintf("Path(`%s`)", c.CallbackPath),
+			Priority:  builtinRoutePriority,
+			AuthRule:  "",
+		},
+		"health": {
+			Action: "allow",
+			// No overlay
+			RouteRule: "!HeaderRegexp(`X-Forwarded-Host`, `.+`) && Path(`/healthz`)",
+			Priority:  builtinRoutePriority,
+			AuthRule:  "",
+		},
+	}
 }
 
 func (c *Config) parseTrustedNetworks() error {
@@ -401,7 +437,15 @@ type Rule struct {
 	RouteRule string `mapstructure:"route-rule"`
 	// Priority defines router rule priority.
 	// Same rule as traefik v3 router applies.
-	// Note that 0 means the default, len(RouteRule).
+	// Note that 0 means the default, len(RouteRule), for every rule the
+	// operator defines, whatever its name. A rule named "default", "callback"
+	// or "health" replaces the built-in rule of that name, priority included,
+	// so that overriding one means taking responsibility for its priority:
+	// the built-in "callback" and "health" rules have builtinRoutePriority,
+	// so that no other rule takes their paths, and an override of either
+	// needs a priority above any rule that could also match its path, while
+	// one named "default" needs -10000, that of the built-in one, to stay
+	// below every other rule.
 	Priority int `mapstructure:"priority"`
 	// AuthRule defines whether a user is allowed to pass *after* authenticating the user.
 	// Headers will be set *only when* this AuthRule passes.
@@ -418,6 +462,15 @@ type Rule struct {
 	//
 	// Defaults to: True(). (pass-all)
 	AuthRule string `mapstructure:"auth-rule"`
+}
+
+// routePriority returns the priority the rule is routed at: Priority, or the
+// length of RouteRule if Priority is 0.
+func (r *Rule) routePriority() int {
+	if r.Priority == 0 {
+		return routerule.GetRulePriority(r.RouteRule)
+	}
+	return r.Priority
 }
 
 // setup performs validation and setup.

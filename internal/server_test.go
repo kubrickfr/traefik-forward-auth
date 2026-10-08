@@ -2211,6 +2211,183 @@ func TestServerDefaultAction(t *testing.T) {
 	assert.Equal(200, res.StatusCode, "request should be allowed with default handler")
 }
 
+func TestServerOverriddenDefaultRuleKeepsCallback(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	// An overridden default rule without a priority is ranked by its length,
+	// 15 here, which used to outrank the callback rule, at priority 1, so
+	// that the callback was handled by the default rule and the login never
+	// completed. The callback rule now outranks it.
+	config = lo.Must(NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+  default:
+    action: soft-auth
+`)))
+	log = NewDefaultLogger(config)
+
+	nonce := "12345678901234567890123456789012"
+	server, serverURL := NewOAuthServer(t, DeriveFlowParams(config.secretBytes, nonce).PKCEVerifier)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/token"}
+	config.Providers.Google.UserURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/userinfo"}
+
+	// The default rule still applies elsewhere
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/random"), nil)
+	assert.Equal(200, res.StatusCode, "the overridden default rule should soft-auth other paths")
+
+	// The callback reaches the callback handler, which refuses it without a
+	// state rather than letting it through
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+
+	// and completes a valid login
+	req, c := newCallbackRequest("http://example.com/_oauth", nonce, "http://example.com/x")
+	res, _ = doHttpRequest(req, c)
+	require.Equal(303, res.StatusCode, "a valid callback should complete the login")
+	assert.Equal("http://example.com/x", res.Header.Get("Location"))
+	assert.True(lo.ContainsBy(res.Cookies(), func(rc *http.Cookie) bool {
+		return rc.Name == "__Host-_forward_auth" && rc.Value != ""
+	}), "the callback should set the auth cookie")
+}
+
+// loadTestConfig sets the global config and logger from the given rules,
+// on top of a Google provider
+func loadTestConfig(t *testing.T, rules string) {
+	t.Helper()
+	c, err := NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+`+rules))
+	require.NoError(t, err)
+	config = c
+	log = NewDefaultLogger(config)
+}
+
+func TestServerOverriddenDefaultRuleKeepsOrder(t *testing.T) {
+	assert := assert.New(t)
+
+	// An overridden default rule without a priority keeps ranking by its
+	// length, 18, above a shorter rule of the operator's, 13, as before the
+	// built-in rules got their precedence: no rule of the operator's changes
+	// rank
+	loadTestConfig(t, `
+  default:
+    action: auth
+    route-rule: `+"PathPrefix(`/app`)"+`
+  public:
+    action: allow
+    route-rule: `+"Path(`/app/a`)"+`
+`)
+
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/app/a"), nil)
+	require.Equal(t, 303, res.StatusCode, "the overridden default rule should still outrank the shorter allow rule")
+	fwd, _ := res.Location()
+	assert.Equal("accounts.google.com", fwd.Host, "/app/a should still demand a login")
+
+	// and still loses to the callback rule
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+}
+
+func TestServerOverriddenBuiltinRulesKeepOrder(t *testing.T) {
+	for _, override := range []struct {
+		name, action string
+		elsewhere    int
+	}{
+		{"health", "allow", 200},
+		{"callback", "callback", 401},
+	} {
+		t.Run(override.name, func(t *testing.T) {
+			assert := assert.New(t)
+
+			// An override of a built-in rule with a broad route-rule and no
+			// priority is ranked by its length, 15, as any rule is, rather
+			// than given the precedence of the built-in rule, and does not
+			// outrank a longer rule of the operator's, 20
+			loadTestConfig(t, `
+  `+override.name+`:
+    action: `+override.action+`
+    route-rule: `+"PathPrefix(`/`)"+`
+  admin:
+    action: auth
+    route-rule: `+"PathPrefix(`/admin`)"+`
+`)
+
+			res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/admin"), nil)
+			require.Equal(t, 303, res.StatusCode, "/admin should still be handled by the auth rule")
+			fwd, _ := res.Location()
+			assert.Equal("accounts.google.com", fwd.Host, "/admin should still demand a login")
+
+			res, _ = doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+			assert.Equal(override.elsewhere, res.StatusCode, "/x should be handled by the overriding rule")
+		})
+	}
+}
+
+func TestServerCallbackOutranksOperatorRules(t *testing.T) {
+	assert := assert.New(t)
+
+	// An allow rule that also matches the callback path, at a priority of the
+	// operator's own, no longer takes the provider's redirect back
+	loadTestConfig(t, `
+  public:
+    action: allow
+    route-rule: `+"PathPrefix(`/`)"+`
+    priority: 100
+`)
+
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+	assert.Equal(200, res.StatusCode, "the allow rule should apply elsewhere")
+
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+}
+
+func TestServerHealthOutranksOperatorRules(t *testing.T) {
+	for _, action := range []string{"auth", "allow"} {
+		t.Run(action, func(t *testing.T) {
+			assert := assert.New(t)
+
+			// A catch-all rule of the operator's, at a priority of its own,
+			// leaves the health check made to the gateway itself alone
+			loadTestConfig(t, `
+  all:
+    action: `+action+`
+    route-rule: `+"PathPrefix(`/`)"+`
+    priority: 100
+`)
+			var hook *test.Hook
+			log, hook = test.NewNullLogger()
+			log.SetLevel(logrus.DebugLevel)
+
+			w := httptest.NewRecorder()
+			NewServer().RootHandler(w, httptest.NewRequest("GET", "/healthz", nil))
+			assert.Equal(200, w.Code, "/healthz without forwarded headers should be allowed")
+			assert.True(lo.ContainsBy(hook.AllEntries(), func(e *logrus.Entry) bool {
+				return e.Data["handler"] == "Allow" && e.Data["rule"] == "health"
+			}), "/healthz should be answered by the health rule")
+
+			// A forwarded request to /healthz is the operator's to rule on
+			res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/healthz"), nil)
+			assert.Equal(lo.Ternary(action == "auth", 303, 200), res.StatusCode,
+				"a forwarded /healthz should be handled by the operator's rule")
+		})
+	}
+}
+
 func TestServerDefaultProvider(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

@@ -50,10 +50,9 @@ func (s *Server) buildRoutes() {
 	// Let's build a router
 	for name, rule := range config.Rules {
 		// err should not occur because rule is validated beforehand
-		priority := lo.Ternary(rule.Priority == 0, routerule.GetRulePriority(rule.RouteRule), rule.Priority)
 		authPred := lo.Must(authrule.NewAuthRule(rule.AuthRule, config.InfoFields))
 		handler := s.Handler(rule.Action, config.Provider, name, authPred)
-		lo.Must0(s.muxer.AddRoute(rule.RouteRule, priority, handler))
+		lo.Must0(s.muxer.AddRoute(rule.RouteRule, rule.routePriority(), handler))
 	}
 }
 
