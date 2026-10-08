@@ -359,11 +359,11 @@ func TestBackendPathViews(t *testing.T) {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.URL = u
 
-		views, ok := backendPathViews(r)
-		readings := make([]reading, 0, len(views))
-		for _, v := range views {
-			assert.Equal(t, strings.ReplaceAll(v.path, `\`, "/"), v.req.URL.Path, "view of %q routes on its reading", v.path)
-			readings = append(readings, reading{v.steps, v.path})
+		got, ok := backendPathViews(r)
+		readings := make([]reading, 0, len(got))
+		for _, rd := range got {
+			assert.NotContains(t, rd.path, `\`, "readings read \"\\\" as \"/\"")
+			readings = append(readings, reading{rd.steps, rd.path})
 		}
 		return readings, ok
 	}
@@ -444,7 +444,68 @@ func TestBackendPathViews(t *testing.T) {
 	assert.Contains(t, got, reading{strings.Repeat("decode,", maxExtraDecodes) + "decode", "/x//"})
 	_, ok = readingsOf("/x/" + encodedSlash(2+maxExtraDecodes))
 	assert.False(t, ok, "a path that still changes past the bound should not be read")
+
+	// How many readings realistic paths have
+	for _, tt := range []struct {
+		uri  string
+		want int
+	}{
+		{"/a/b", 1},
+		{"/projects/group%2Fname", 1},
+		{"/api/v4/projects/group%2Fname/repository/files/src%2Fmain.go/raw", 1},
+		{"/files/report%20(final).pdf", 1},
+		{"/caf%C3%A9/menu", 1},
+		{"/Account/Login", 2},
+		{"/users;jsessionid=ABC/profile", 3},
+		{"/a%252Fb;p/c", 4},
+	} {
+		got, ok := readingsOf(tt.uri)
+		assert.True(t, ok, "%q should be read", tt.uri)
+		assert.Len(t, got, tt.want, "readings of %q", tt.uri)
+	}
+
+	// Escapes nested to several depths multiply the readings
+	got, ok = readingsOf(nearCapPath)
+	assert.True(t, ok, "%q should be read", nearCapPath)
+	assert.Greater(t, len(got), maxPathViews/2, "readings of %q", nearCapPath)
+	_, ok = readingsOf(adversarialPath)
+	assert.False(t, ok, "%q should have too many readings", adversarialPath)
+
+	// Too long to be read at all
+	_, ok = readingsOf("/" + strings.Repeat("a", maxForwardedPathLen))
+	assert.False(t, ok, "a path longer than maxForwardedPathLen should not be read")
 }
+
+// encodeDeep percent-encodes every byte of s, then encodes the "%" of each
+// escape depth-1 times more, so that s takes depth decodings to come back.
+func encodeDeep(s string, depth int) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		fmt.Fprintf(&b, "%%%s%02X", strings.Repeat("25", depth-1), s[i])
+	}
+	return b.String()
+}
+
+// deepPath builds a path with a segment for each depth from 1 to 5, holding
+// each of seps encoded to that depth.
+func deepPath(seps ...string) string {
+	var b strings.Builder
+	for depth := 1; depth <= 1+maxExtraDecodes; depth++ {
+		b.WriteString("/a")
+		for i, sep := range seps {
+			b.WriteString(encodeDeep(sep, depth))
+			b.WriteByte(byte('b' + i))
+		}
+	}
+	return b.String()
+}
+
+var (
+	// 50 readings, 90 bytes
+	nearCapPath = deepPath(";", "?")
+	// 600 readings without the cap, 205 bytes
+	adversarialPath = deepPath(";", "?", "//", "E")
+)
 
 func TestServerRootHandlerRejectsDeeperReadings(t *testing.T) {
 	assert := assert.New(t)
@@ -687,6 +748,100 @@ func TestServerRootHandlerCapitalisedRules(t *testing.T) {
 	}
 	for _, uri := range []string{"/Account/Login", "/account/login", "/ACCOUNT/LOGIN"} {
 		assert.Equal(200, statusFor(uri), "%q should be allowed", uri)
+	}
+}
+
+func TestServerRootHandlerBoundsPathWork(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["public"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/public`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// Exactly maxForwardedPathLen bytes of "a/" segments
+	longest := "/public/" + strings.Repeat("a/", (maxForwardedPathLen-len("/public/"))/2)
+	require.Len(t, longest, maxForwardedPathLen)
+	assert.Equal(200, statusFor(longest), "a path of maxForwardedPathLen bytes should be allowed")
+	assert.Equal(200, statusFor("/public"+nearCapPath), "a path just under the cap on readings should be allowed")
+
+	assert.Equal(400, statusFor(longest+"a"), "a path longer than maxForwardedPathLen should be rejected")
+	assert.Equal(400, statusFor("/public"+adversarialPath), "a path with too many readings should be rejected")
+
+	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
+		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
+	})
+	require.Len(t, entries, 2)
+	assert.Equal("Rejecting request whose path is too long", entries[0].Message)
+	assert.Equal(maxForwardedPathLen+1, entries[0].Data["path_length"])
+	assert.Equal("Rejecting request whose path has too many readings", entries[1].Message)
+}
+
+func TestServerRootHandlerDeliberateFalsePositives(t *testing.T) {
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// Each is refused although no backend reading of it is more open than
+	// the rule it selects as forwarded; see backendPathViews
+	tests := []struct {
+		name, rule, uri string
+	}{
+		// Redirected to login before slashes were merged
+		{"merged slashes", "PathPrefix(`/public`)", "//public/x"},
+		// "/login" once the parameter is cut
+		{"path parameter", "Path(`/login`)", "/login;jsessionid=ABC"},
+		// "/img/C" once truncated at the "#"
+		{"escaped hash", "PathRegexp(`\\.png$`)", "/img/C%23.png"},
+		// "/public/.." once truncated at the NUL
+		{"escaped NUL", "PathPrefix(`/public`)", "/public/..%00/admin"},
+	}
+	for _, tt := range tests {
+		initTestConfig()
+		config.Rules["allow"] = &Rule{
+			Action:    "allow",
+			RouteRule: tt.rule,
+			Priority:  100,
+			AuthRule:  "True()",
+		}
+		assert.Equal(t, 400, statusFor(tt.uri), "%s: %q under allow %s", tt.name, tt.uri, tt.rule)
+	}
+}
+
+func BenchmarkBackendPathViews(b *testing.B) {
+	for _, bb := range []struct{ name, uri string }{
+		{"benign", "/api/v4/projects/group%2Fname/issues"},
+		{"near-cap", nearCapPath},
+		{"over-cap", adversarialPath},
+		{"longest", "/" + strings.Repeat("a/", maxForwardedPathLen/2-1) + "a"},
+		{"longest-near-cap", nearCapPath + strings.Repeat("z", maxForwardedPathLen-len(nearCapPath))},
+		{"longest-over-cap", adversarialPath + strings.Repeat("z", maxForwardedPathLen-len(adversarialPath))},
+	} {
+		u, err := url.ParseRequestURI(bb.uri)
+		require.NoError(b, err)
+		r := httptest.NewRequest("GET", "/", nil)
+		r.URL = u
+		b.Run(bb.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				backendPathViews(r)
+			}
+		})
 	}
 }
 

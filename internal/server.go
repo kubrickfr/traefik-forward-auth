@@ -63,19 +63,42 @@ func (s *Server) buildRoutes() {
 // that is rejected outright rather than followed further.
 const maxExtraDecodes = 4
 
-// pathView is one way a backend might read the path of a forwarded request.
-type pathView struct {
+// maxForwardedPathLen bounds the length of the path as forwarded, which
+// RootHandler checks before backendPathViews reads it in several ways. Real
+// paths are far shorter, and nginx and Apache refuse request lines past about
+// 8 KiB by default. Traefik itself accepts much longer ones, up to the 1 MiB
+// Go's HTTP server allows for a request's headers by default, so the gateway
+// sets its own bound.
+const maxForwardedPathLen = 8 << 10
+
+// maxPathViews bounds how many readings backendPathViews lists. Real paths
+// have one to three, or a few more for a path that is both encoded and
+// carries path parameters, while a path built with ";", "/", "\" or "?"
+// escaped to several depths can multiply them into the thousands, each to be
+// matched against every rule. Such a path is rejected outright instead.
+const maxPathViews = 64
+
+// pathReading is one way a backend might read the path of a forwarded request.
+type pathReading struct {
 	// steps lists what was done to the path as forwarded to get this reading,
 	// such as "cut-params,decode", for logging.
 	steps string
-	// path is the path read that way, decoded.
+	// path is the path read that way, decoded, with "\" read as "/".
 	path string
-	// req is a copy of the request, for matching only, that routes on path.
-	req *http.Request
+}
+
+// forwardedPath returns the path of r as forwarded, escaped as it was.
+func forwardedPath(r *http.Request) string {
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.EscapedPath()
 }
 
 // backendPathViews returns the readings of r's path that a backend might act
-// on, and false if the path is encoded too deeply to list them. RootHandler
+// on, and false if it has too many readings to list: if it is longer than
+// maxForwardedPathLen, still decodes to something else after the bound on
+// decoding, or has more than maxPathViews readings. RootHandler
 // rejects the request unless every reading is free of dot segments and selects
 // the same rule as r itself, so that whichever way the backend reads the path,
 // the rule that decided the request is the one meant for what it serves.
@@ -124,6 +147,17 @@ type pathView struct {
 // in PathRegexp(`(?i)^/account/login`), and is then safe on either kind of
 // backend.
 //
+// Requiring every reading to agree also refuses, on purpose, some requests
+// that are harmless on most backends, since the gateway cannot tell which
+// readings its backend uses. Besides "/img/a%3Fb.png" above, these include
+// "//public/x" under an allow rule on PathPrefix(`/public`) over the default
+// auth rule, which used to be redirected to login, as merging its slashes
+// gives the allowed "/public/x"; "/login;jsessionid=ABC" under an allow rule
+// on Path(`/login`), as cutting its parameter gives "/login"; "/img/C%23.png"
+// under PathRegexp(`\.png$`), as truncating it gives "/img/C"; and
+// "/public/..%00/admin", as truncating it gives "/public/..", which has a dot
+// segment.
+//
 // The readings start from the path as forwarded, and apply, in any order:
 //   - decoding, which turns every valid %XX escape into its byte and leaves
 //     any other "%" as it is, as lenient decoders do, and reads "\" as "/"
@@ -146,14 +180,14 @@ type pathView struct {
 // decoding the parser did, and at most 1+maxExtraDecodes times, and none is
 // listed twice. Each is a reading in its own right: merging slashes, say,
 // adds "/a/b" to the readings of "/a//b" rather than replacing it.
-func backendPathViews(r *http.Request) ([]pathView, bool) {
-	forwarded := r.URL.RawPath
-	if forwarded == "" {
-		forwarded = r.URL.EscapedPath()
+func backendPathViews(r *http.Request) ([]pathReading, bool) {
+	forwarded := forwardedPath(r)
+	if len(forwarded) > maxForwardedPathLen {
+		return nil, false
 	}
 
 	type reading struct{ path, steps string }
-	var views []pathView
+	var readings []pathReading
 	listed := make(map[string]bool)
 	level := []reading{{path: forwarded}}
 	for decodes := 0; len(level) > 0; decodes++ {
@@ -171,7 +205,9 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 				level = append(level, reading{cut, joinSteps(rd.steps, step)})
 			}
 		}
-		for i := 0; i < len(level); i++ {
+		// The level never holds more than the readings it will list, bar
+		// those of the path as forwarded, which are few
+		for i := 0; i < len(level) && len(level) <= maxPathViews; i++ {
 			rd := level[i]
 			addCut(rd, cutPathParams(rd.path), "cut-params")
 			addCut(rd, mergeSlashes(rd.path), "merge-slashes")
@@ -180,13 +216,19 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 				addCut(rd, lowercase(rd.path), "lowercase")
 			}
 		}
+		if len(level) > maxPathViews {
+			return nil, false
+		}
 
 		// The path as forwarded is still escaped, and is what r routes on
 		if decodes > 0 {
 			for _, rd := range level {
 				if !listed[rd.path] {
+					if len(readings) == maxPathViews {
+						return nil, false
+					}
 					listed[rd.path] = true
-					views = append(views, pathView{rd.steps, rd.path, routingView(r, rd.path)})
+					readings = append(readings, pathReading{rd.steps, rd.path})
 				}
 			}
 		}
@@ -214,7 +256,7 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 		level = next
 	}
 
-	return views, true
+	return readings, true
 }
 
 // joinSteps appends step to the comma-separated steps.
@@ -228,28 +270,52 @@ func joinSteps(steps, step string) string {
 // decodePercent decodes every valid %XX escape in s, and leaves any other "%"
 // as it is.
 func decodePercent(s string) string {
-	if !strings.Contains(s, "%") {
+	i := strings.IndexByte(s, '%')
+	if i < 0 {
 		return s
 	}
 
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '%' && i+2 < len(s) {
-			if decoded, err := url.PathUnescape(s[i : i+3]); err == nil {
-				b.WriteString(decoded)
-				i += 2
-				continue
-			}
+	b.WriteString(s[:i])
+	for ; i < len(s); i++ {
+		if isEscape(s, i) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			continue
 		}
 		b.WriteByte(s[i])
 	}
 	return b.String()
 }
 
+// isEscape reports whether s holds a valid %XX escape at i.
+func isEscape(s string, i int) bool {
+	return s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2])
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+// unhex returns the value of the hexadecimal digit c, which isHex accepts.
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	default:
+		return c - '0'
+	}
+}
+
 // cutPathParams cuts each segment of path at its first ";", treating "\" as
 // "/", as backends that drop path parameters do.
 func cutPathParams(path string) string {
+	if !strings.ContainsAny(path, `;\`) {
+		return path
+	}
 	segs := slices.Collect(pathSegments(path))
 	for i, seg := range segs {
 		segs[i] = cutParams(seg)
@@ -295,11 +361,8 @@ func lowercase(path string) string {
 	var b strings.Builder
 	b.Grow(len(path))
 	start := 0
-	for i := 0; i+2 < len(path); i++ {
-		if path[i] != '%' {
-			continue
-		}
-		if _, err := url.PathUnescape(path[i : i+3]); err != nil {
+	for i := 0; i < len(path); i++ {
+		if !isEscape(path, i) {
 			continue
 		}
 		b.WriteString(strings.ToLower(path[start:i]))
@@ -406,35 +469,44 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 	// might act on: none may have a dot segment, and all must select the rule
 	// the request itself does
 	if r.URL != nil {
-		views, ok := backendPathViews(r)
+		if n := len(forwardedPath(r)); n > maxForwardedPathLen {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithField("path_length", n).
+				Warn("Rejecting request whose path is too long")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		readings, ok := backendPathViews(r)
 		if !ok {
 			s.logger(r, "Root", "none", "Rejecting request").
 				WithField("path", escapeNewlines(r.URL.EscapedPath())).
-				Warn("Rejecting request whose path is encoded too deeply")
+				Warn("Rejecting request whose path has too many readings")
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
 
 		index, _ := s.muxer.Match(r)
-		for _, view := range views {
-			if hasDotSegment(view.path) {
+		for _, reading := range readings {
+			if hasDotSegment(reading.path) {
 				s.logger(r, "Root", "none", "Rejecting request").
 					WithFields(logrus.Fields{
 						"path":         escapeNewlines(r.URL.Path),
-						"view":         view.steps,
-						"decoded_path": escapeNewlines(view.req.URL.Path),
+						"view":         reading.steps,
+						"decoded_path": escapeNewlines(reading.path),
 					}).
 					Warn("Rejecting request with a dot segment in its path")
 				http.Error(w, "Bad Request", http.StatusBadRequest)
 				return
 			}
 
-			if viewIndex, _ := s.muxer.Match(view.req); viewIndex != index {
+			// Built for this one match, and let go of after it
+			if viewIndex, _ := s.muxer.Match(routingView(r, reading.path)); viewIndex != index {
 				s.logger(r, "Root", "none", "Rejecting request").
 					WithFields(logrus.Fields{
 						"path":         escapeNewlines(r.URL.EscapedPath()),
-						"view":         view.steps,
-						"decoded_path": escapeNewlines(view.req.URL.Path),
+						"view":         reading.steps,
+						"decoded_path": escapeNewlines(reading.path),
 					}).
 					Warn("Rejecting request whose decoded path matches another rule")
 				http.Error(w, "Bad Request", http.StatusBadRequest)
