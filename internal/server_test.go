@@ -478,6 +478,54 @@ func TestServerAuthHandlerTrustedIP_notTrusted(t *testing.T) {
 	assert.Equal(303, res.StatusCode, "untrusted ip should not be allowed")
 }
 
+func TestServerAuthHandlerTrustedIP_repeatedHeaderTrustedFirst(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	// The right-most address across all header lines is the one checked, not
+	// the right-most of the first line, which the client may have written
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	req.Header.Del("X-Forwarded-For")
+	req.Header.Add("X-Forwarded-For", "10.0.0.1, 127.0.0.2")
+	req.Header.Add("X-Forwarded-For", "10.0.0.3, 127.0.0.1")
+
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode, "trusted ip on an earlier header line should not be allowed")
+
+	// The logged source should show every header line, not the first only
+	require.NotEmpty(t, hook.AllEntries())
+	assert.Equal("10.0.0.1, 127.0.0.2, 10.0.0.3, 127.0.0.1", hook.LastEntry().Data["source_ip"])
+}
+
+func TestServerAuthHandlerTrustedIP_repeatedHeaderTrustedLast(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// The right-most address across all header lines is the one checked
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	req.Header.Del("X-Forwarded-For")
+	req.Header.Add("X-Forwarded-For", "10.0.0.3, 127.0.0.1")
+	req.Header.Add("X-Forwarded-For", "10.0.0.1, 127.0.0.2")
+
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode, "trusted ip at the end of the last header line should be allowed")
+}
+
+func TestServerAuthHandlerTrustedIP_trustedNotLast(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Only the right-most address is checked, wherever else a trusted one is
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1, 127.0.0.2, 127.0.0.1")
+
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode, "trusted ip before the right-most one should not be allowed")
+}
+
 func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

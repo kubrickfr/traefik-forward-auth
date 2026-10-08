@@ -192,7 +192,10 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 		// Logging setup
 		logger := s.logger(r, "Auth", rule, "Authenticating request")
 
-		ipAddr := escapeNewlines(r.Header.Get("X-Forwarded-For"))
+		// Join every header line, so that the right-most entry checked below is
+		// the right-most one overall: Header.Get would return the first line
+		// only, which is the one furthest from us and the easiest to forge
+		ipAddr := escapeNewlines(strings.Join(r.Header.Values("X-Forwarded-For"), ", "))
 		if ipAddr == "" {
 			logger.Warn("missing x-forwarded-for header")
 		} else {
@@ -544,7 +547,7 @@ func (s *Server) logger(r *http.Request, handler, rule, msg string) *logrus.Entr
 		"proto":     escapeNewlines(r.Header.Get("X-Forwarded-Proto")),
 		"host":      escapeNewlines(r.Header.Get("X-Forwarded-Host")),
 		"uri":       redactedURI(escapeNewlines(r.Header.Get("X-Forwarded-Uri"))),
-		"source_ip": escapeNewlines(r.Header.Get("X-Forwarded-For")),
+		"source_ip": escapeNewlines(strings.Join(r.Header.Values("X-Forwarded-For"), ", ")),
 	})
 
 	// Log request
