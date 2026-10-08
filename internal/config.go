@@ -157,16 +157,20 @@ func (c *Config) setup() error {
 		return fmt.Errorf("\"secret\" must be at least %d bytes, got %d", minSecretLength, len(c.Secret))
 	}
 
-	// Refuse a cookie name that already starts with the __Host- prefix. It is
-	// applied wherever a cookie can carry it, see hostPrefixed, and browsers
-	// refuse a cookie named with it everywhere else. They match the prefix
+	// Refuse a cookie name that starts with a prefix browsers reserve. The
+	// __Host- prefix is applied wherever a cookie can carry it, see
+	// hostPrefixed, and browsers refuse a cookie named with it everywhere
+	// else. They refuse one named with __Secure- unless it is Secure, so under
+	// "insecure-cookie" every login would loop. Browsers match the prefixes
 	// case-insensitively, RFC 6265bis section 5.4, and so does this check.
 	for _, opt := range []struct{ key, name string }{
 		{"cookie-name", c.CookieName},
 		{"csrf-cookie-name", c.CSRFCookieName},
 	} {
-		if len(opt.name) >= len(hostCookiePrefix) && strings.EqualFold(opt.name[:len(hostCookiePrefix)], hostCookiePrefix) {
-			return fmt.Errorf("%q must not start with %q, the prefix is applied automatically", opt.key, hostCookiePrefix)
+		for _, prefix := range []string{hostCookiePrefix, "__Secure-"} {
+			if len(opt.name) >= len(prefix) && strings.EqualFold(opt.name[:len(prefix)], prefix) {
+				return fmt.Errorf("%q must not start with %q: the __Host- and __Secure- prefixes are reserved, and __Host- is applied automatically", opt.key, prefix)
+			}
 		}
 	}
 

@@ -163,11 +163,13 @@ func (s *Server) hardAuthHandler(providerName, rule string, authPred authrule.Pr
 // 401 rather than redirecting them to the provider.
 //
 // This is intended for routes that cannot act on a redirect, such as background
-// or XHR requests. Redirecting those is not only useless to the caller, it also
-// mints a CSRF cookie for a login flow that will never complete. Enough of those
-// make authRedirect purge every CSRF cookie, including the one of any login flow
-// concurrently in progress, which breaks an interactive login happening in
-// another tab of the same browser.
+// or XHR requests. Redirecting those is not only useless to the caller, each
+// redirect also mints a CSRF cookie for a login flow that will never complete,
+// which the browser carries for its full lifetime. Past maxCSRFCookies,
+// authRedirect evicts the oldest of them, so a flood of such requests still
+// evicts the CSRF cookie of a login flow in progress once enough abandoned
+// flows have been started after it, which breaks an interactive login
+// happening in another tab of the same browser.
 func (s *Server) denyAuthHandler(providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
 	return s.authHandler(providerName, rule, authModeDeny, authPred)
 }
