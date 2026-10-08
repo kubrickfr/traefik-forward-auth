@@ -254,7 +254,7 @@ From an earlier version of this fork:
 - **Every user is logged out once** on HTTPS hosts that no cookie domain matches: the auth cookie there is now named with the `__Host-` prefix (`__Host-_forward_auth` by default, see [Cookies](#cookies)), so the cookie browsers hold is no longer read. A login in progress across the upgrade fails once at the callback, for the same reason.
 - **Scripted clients** that send the auth cookie by name, for instance with a token from the `sign` command, must use the prefixed name, `__Host-<cookie-name>`, on those hosts. Clients that store and replay the cookies they are given need no change.
 - **Logout also clears the cookies older versions set**, under the plain name, host-only or scoped to the request host, so that nobody stays logged in through a leftover cookie.
-- **Some settings now stop the service at startup:** a `secret` shorter than 32 bytes, and a `cookie-name` or `csrf-cookie-name` starting with `__Host-` or `__Secure-`. A `rules.<name>:` or `headers.<name>:` entry with nothing under it, which used to crash the service, is now refused with an error naming it, e.g. `rule "default" has no settings`.
+- **Some settings now stop the service at startup:** a `secret` shorter than 32 bytes, and a `cookie-name` or `csrf-cookie-name` starting with `__Host-` or `__Secure-`. A `rules.<name>:` or `headers.<name>:` entry with nothing under it, which used to crash the service, is now refused with an error naming it, e.g. `rule "default" has no settings`, and so is a `callback-path` of `/healthz`.
 - **The built-in `callback` and `health` rules now have priority 1048576**, so they win on the callback path and on a direct `/healthz` probe over any rule that does not set a higher priority. If one of your rules was meant to handle your `callback-path` or a direct `/healthz`, give it a priority above 1048576.
 - **PKCE is sent by default.** If logins start failing at the token exchange, see [PKCE and nonce](#pkce-and-nonce).
 
@@ -361,7 +361,7 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
 - `callback-path`
 
-   Customise the path that this service uses to handle the callback following authentication.
+   Customise the path that this service uses to handle the callback following authentication. It cannot be `/healthz`, see `rules`.
 
    Default: `/_oauth`
 
@@ -419,7 +419,7 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
            - ``Query(`foo`, `bar`)``
            - ``QueryRegexp(`foo`, `^b.r$`)``
            - ``ClientIP(`10.0.0.0/8`)`` - beware: this matches the address of the connection to this service, which behind traefik is always traefik's own, never the client's. To match the client, use an anchored ``HeaderRegexp(`X-Forwarded-For`, `^192\.0\.2\.7$`)``: the forward-auth middleware sets that header to the address of traefik's peer alone, as long as `trustForwardHeader` is off (see [Deployment requirements](#deployment-requirements)).
-       - `priority` - route-rule's priority, working similarly to traefik v3 router rules. Higher number means the rule is checked earlier. Defaults to string length of the route-rule. The built-in `callback` and `health` rules have priority 1048576 (1<<20), above the length of any real route-rule, so they win on their paths over every rule that does not set a higher one; if you override either, set its `priority` yourself, e.g. to 1048576, to keep that precedence.
+       - `priority` - route-rule's priority, working similarly to traefik v3 router rules. Higher number means the rule is checked earlier. Defaults to string length of the route-rule. The built-in `callback` and `health` rules have priority 1048576 (1<<20), above the length of any real route-rule, so they win on their paths over every rule that does not set a higher one. A rule you name `callback` or `health` replaces the built-in one, priority included, and is ranked by its length like any other unless you set its `priority`, e.g. to 1048576, to keep that precedence. Rules of equal priority are tried in the order of their names, so a tie goes to the rule whose name sorts first.
        - `auth-rule` - traefik router-like language to express whether a user is allowed to pass *after* authenticating the user. Headers will be set *only when* this AuthRule passes. Defaults to `True()` which passes all users. Allowed functions are:
          - ``True()`` - Always passes.
          - ``In(`path`, `value1`, `value2`, ...)`` - Passes when the userinfo is one of the values.
@@ -465,6 +465,8 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
    No gateway can enumerate every backend's normalisation, so keep `auth` as the default rule, make `allow` rules narrow and exact (``Path(`/healthz`)`` rather than ``PathPrefix(`/`)``), and never place an `allow` rule broader than an `auth` rule under it, such as an `allow` on ``PathPrefix(`/api`)`` over an `auth` on ``PathPrefix(`/api/admin`)``.
 
    Default: `rules.default.action: auth`, `rules.default.priority: -10000`, plus the built-in `callback` rule, and a `health` rule that allows `/healthz` for requests without `X-Forwarded-Host`, that is, not sent by traefik, both at priority 1048576. A rule you name `default`, `callback` or `health` replaces the built-in one.
+
+   Because of the `health` rule, `callback-path` cannot be `/healthz`: the service refuses to start with it, as the callback rule would take the health probe.
 
 - `rules.default.action`
 
