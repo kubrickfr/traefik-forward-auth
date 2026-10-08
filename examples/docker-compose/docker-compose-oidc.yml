@@ -88,8 +88,9 @@ configs:
   traefik-forward-auth:
     # An auth-rule on email is only as good as the provider's verification of
     # it, so require email_verified too; the claim must be in the ID token.
-    # The default rule keeps its built-in priority, or it would shadow the
-    # callback. "$$" is compose's escape for a literal "$".
+    # The default rule sets the built-in priority, -10000: without it, it
+    # would rank by the length of its route-rule, above any shorter rule.
+    # "$$" is compose's escape for a literal "$".
     content: |
       info-fields:
         - email
