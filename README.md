@@ -1,6 +1,6 @@
 # Traefik Forward Auth
 
-A minimal forward authentication service that provides OAuth/SSO login and authentication for the [traefik](https://github.com/containous/traefik) reverse proxy/load balancer.
+A minimal forward authentication service that provides OAuth/SSO login and authentication for the [traefik](https://github.com/traefik/traefik) reverse proxy/load balancer.
 
 ## @traPtitech fork notes
 
@@ -81,7 +81,7 @@ I haven't tried using the other providers, but all the tests still pass.
   - [Applying Authentication](#applying-authentication)
     - [Global Authentication](#global-authentication)
     - [Selective Ingress Authentication in Kubernetes](#selective-ingress-authentication-in-kubernetes)
-    - [Selective Container Authentication in Swarm](#selective-container-authentication-in-swarm)
+    - [Selective Container Authentication with Docker](#selective-container-authentication-with-docker)
     - [Rules Based Authentication](#rules-based-authentication)
   - [Operation Modes](#operation-modes)
     - [Overlay Mode](#overlay-mode)
@@ -103,39 +103,52 @@ docker-compose.yml:
 ```yaml
 services:
   traefik:
-    image: traefik:v3.0
-    command: --providers.docker
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedByDefault=false
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls=true
     ports:
-      - "8085:80"
+      - "443:443"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [apps, auth]
 
   traefik-forward-auth:
-    image: ghcr.io/jordemort/traefik-forward-auth:latest
+    image: ghcr.io/<your-fork>/traefik-forward-auth:latest # the image you publish from your fork
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
       - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
-      - INSECURE_COOKIE=true # Example assumes no https, do not use in production
-    labels:
-      - "traefik.http.middlewares.traefik-forward-auth.forwardauth.address=http://traefik-forward-auth:4181"
-      - "traefik.http.middlewares.traefik-forward-auth.forwardauth.authResponseHeaders=X-Forwarded-User"
-      - "traefik.http.services.traefik-forward-auth.loadbalancer.server.port=4181"
+    networks: [auth]
 
   whoami:
-    image: containous/whoami
+    image: traefik/whoami
     labels:
+      - "traefik.enable=true"
       - "traefik.http.routers.whoami.rule=Host(`whoami.mycompany.com`)"
       - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
+      - "traefik.http.middlewares.traefik-forward-auth.forwardauth.address=http://traefik-forward-auth:4181"
+      - "traefik.http.middlewares.traefik-forward-auth.forwardauth.authResponseHeaders=X-Forwarded-User"
+    networks: [apps]
+
+networks:
+  apps:
+  auth:
 ```
 
 This example reads the signing secret from the `SECRET` environment variable (or a `.env` file next to it), and compose refuses to start the stack without it, e.g. run `SECRET=$(openssl rand -hex 16) docker compose up`.
 
+Traefik serves HTTPS with its default self-signed certificate, which is enough to try it out: the cookies are `Secure` and need HTTPS (see `insecure-cookie`). The forward-auth service has no published port and no traefik labels, the middleware being declared on `whoami` instead, so that nothing but the middleware can reach it, see [Deployment requirements](#deployment-requirements).
+
 #### Advanced:
 
-Please see the examples directory for a more complete [docker-compose.yml](examples/traefik-v2/swarm/docker-compose.yml) or [kubernetes/simple-separate-pod](examples/traefik-v2/kubernetes/simple-separate-pod/).
+The [examples/docker-compose](examples/docker-compose/) directory has complete, commented files, each with an HTTP to HTTPS redirect and the service on a network of its own with traefik:
 
-Also in the examples directory is [docker-compose-auth-host.yml](examples/traefik-v2/swarm/docker-compose-auth-host.yml) and [kubernetes/advanced-separate-pod](examples/traefik-v2/kubernetes/advanced-separate-pod/) which shows how to configure a central auth host, along with some other options.
+- [docker-compose.yml](examples/docker-compose/docker-compose.yml) - overlay mode with the Google provider
+- [docker-compose-auth-host.yml](examples/docker-compose/docker-compose-auth-host.yml) - a central auth host, with a cookie domain
+- [docker-compose-oidc.yml](examples/docker-compose/docker-compose-oidc.yml) - an OpenID Connect provider, with an `email_verified` rule read from a configuration file
 
 #### Provider Setup
 
@@ -572,9 +585,9 @@ spec:
       - name: traefik-forward-auth
 ```
 
-See the examples directory for more examples.
+The examples directory has no Kubernetes manifests; the middleware settings of the [compose examples](#advanced) carry over to the `forwardAuth` of a `Middleware` resource as they are.
 
-#### Selective Container Authentication in Swarm
+#### Selective Container Authentication with Docker
 
 You can apply labels to selected containers:
 
@@ -586,7 +599,7 @@ whoami:
     - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
 ```
 
-See the examples directory for more examples.
+See the [compose examples](#advanced) for complete files. With Docker Swarm, use traefik's `swarm` provider instead, and put the labels under `deploy.labels`.
 
 #### Rules Based Authentication
 
@@ -625,7 +638,7 @@ As the hostname in the `redirect_uri` is dynamically generated based on the orig
 
 #### Auth Host Mode
 
-This is an optional mode of operation that is useful when dealing with a large number of subdomains, it is activated by using the `auth-host` config option (see [this example docker-compose.yml](examples/traefik-v2/swarm/docker-compose-auth-host.yml) or [this kubernetes example](https://github.com/thomseddon/traefik-forward-auth/tree/master/examples/traefik-v2/kubernetes/advanced-separate-pod)).
+This is an optional mode of operation that is useful when dealing with a large number of subdomains, it is activated by using the `auth-host` config option (see [docker-compose-auth-host.yml](examples/docker-compose/docker-compose-auth-host.yml)).
 
 For example, if you have a few applications: `app1.test.com`, `app2.test.com`, `appN.test.com`, adding every domain to Google's console can become laborious.
 To utilise an auth host, permit domain level cookies by setting the cookie domain to `test.com` then set the `auth-host` to: `auth.test.com`.
@@ -648,7 +661,7 @@ Two criteria must be met for an `auth-host` to be used:
 1. Request matches one of the `cookie-domains`
 2. `auth-host` is also a subdomain of that same cookie domain (setup refuses an `auth-host` that matches none of them)
 
-Please note: For Auth Host mode to work, you must ensure that requests to your auth-host are routed to the traefik-forward-auth container, as demonstrated with the service labels in the [docker-compose-auth.yml](examples/traefik-v2/swarm/docker-compose-auth-host.yml) example and the [ingressroute resource](examples/traefik-v2/kubernetes/advanced-separate-pod/traefik-forward-auth/ingress.yaml) in a kubernetes example.
+Please note: For Auth Host mode to work, you must ensure that requests to your auth-host are routed to the traefik-forward-auth container, with the forward-auth middleware applied, as the labels of `traefik-forward-auth` in [docker-compose-auth-host.yml](examples/docker-compose/docker-compose-auth-host.yml) do: the callback reaches the service through the middleware, like any other request.
 
 ### Authenticating requests that cannot follow a redirect
 
