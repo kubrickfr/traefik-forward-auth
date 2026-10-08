@@ -4,7 +4,7 @@
 # Register https://whoami.example.com/_oauth as a redirect URI with the
 # provider, point whoami.example.com at this machine, then run:
 #
-#   SECRET=$(openssl rand -hex 16) docker compose -f docker-compose-oidc.yml up
+#   SECRET=$(openssl rand -hex 32) docker compose -f docker-compose-oidc.yml up
 #
 # The service fetches the provider's discovery document at startup, and does
 # not start if it cannot.
@@ -53,7 +53,7 @@ services:
       - PROVIDERS_OIDC_CLIENT_SECRET=your-client-secret
       # Only for a provider that misbehaves on PKCE parameters.
       # - PROVIDERS_OIDC_PKCE=false
-      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 32}
       - LOG_LEVEL=info
       # Only needed behind a plain-http entrypoint. It drops the Secure
       # attribute and the __Host- prefix, so the auth cookie travels in clear

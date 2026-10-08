@@ -9,7 +9,7 @@
 #
 # Point whoami.example.com and auth.example.com at this machine, then run:
 #
-#   SECRET=$(openssl rand -hex 16) docker compose -f docker-compose-auth-host.yml up
+#   SECRET=$(openssl rand -hex 32) docker compose -f docker-compose-auth-host.yml up
 
 services:
   traefik:
@@ -44,7 +44,7 @@ services:
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
-      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 32}
       # The auth host must fall under one of the cookie domains.
       - COOKIE_DOMAINS=example.com
       - AUTH_HOST=auth.example.com

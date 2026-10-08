@@ -120,7 +120,7 @@ services:
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
-      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 32}
     networks: [auth]
 
   whoami:
@@ -138,7 +138,7 @@ networks:
   auth:
 ```
 
-This example reads the signing secret from the `SECRET` environment variable (or a `.env` file next to it), and compose refuses to start the stack without it, e.g. run `SECRET=$(openssl rand -hex 16) docker compose up`.
+This example reads the signing secret from the `SECRET` environment variable (or a `.env` file next to it), and compose refuses to start the stack without it, e.g. run `SECRET=$(openssl rand -hex 32) docker compose up`.
 
 Traefik serves HTTPS with its default self-signed certificate, which is enough to try it out: the cookies are `Secure` and need HTTPS (see `insecure-cookie`). The forward-auth service has no published port and no traefik labels, the middleware being declared on `whoami` instead, so that nothing but the middleware can reach it, see [Deployment requirements](#deployment-requirements).
 
@@ -386,9 +386,9 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
 - `secret`
 
-   Used to sign the auth cookie, and to derive the PKCE verifier and OIDC nonce of each login. Must be random, e.g. the output of `openssl rand -hex 16`.
+   Used to sign the auth cookie, and to derive the PKCE verifier and OIDC nonce of each login. Must be random, e.g. the output of `openssl rand -hex 32`.
 
-   Cookies are signed with HS256, so the secret must be at least 32 bytes long; a shorter one is rejected at startup. The suggested `openssl rand -hex 16` produces 32 characters.
+   Cookies are signed with HS256, so the secret must be at least 32 bytes long; a shorter one is rejected at startup. That check counts the bytes of the value, not the random bytes behind them, so it only rejects a secret too short to be a 256-bit key and cannot tell a low-entropy one: generate 32 random bytes, as `openssl rand -hex 32` does in 64 hex characters, rather than 32 characters, which `openssl rand -hex 16` makes from only 16.
 
    Every replica must use the same secret: a login can start on one and reach the callback on another, which has to derive the same verifier and nonce, and a cookie one replica signs has to verify on the others. Rotating it logs everyone out, and the logins in flight at that moment fail at the callback.
 

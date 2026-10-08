@@ -4,7 +4,7 @@
 # Point whoami.example.com at this machine, register
 # https://whoami.example.com/_oauth as a redirect URI with Google, then run:
 #
-#   SECRET=$(openssl rand -hex 16) docker compose up
+#   SECRET=$(openssl rand -hex 32) docker compose up
 #
 # The README explains each setting, see "Deployment requirements" in
 # particular.
@@ -43,7 +43,7 @@ services:
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
-      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 32}
       - LOG_LEVEL=info
       # Only needed behind a plain-http entrypoint. It drops the Secure
       # attribute and the __Host- prefix, so the auth cookie travels in clear
