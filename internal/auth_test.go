@@ -770,7 +770,7 @@ func TestMakeState(t *testing.T) {
 	// What MakeState makes, ValidateState and ValidateCSRFCookie accept with
 	// the cookie MakeCSRFCookie makes for the same nonce
 	r := httptest.NewRequest("GET", "http://example.com/", nil)
-	_, nonce := Nonce()
+	nonce, _ := Nonce()
 	state = MakeState(redirect, &p, nonce)
 	assert.NotContains(state, nonce, "the state should not carry the nonce")
 	assert.NoError(ValidateState(state))
@@ -790,13 +790,13 @@ func TestMakeState(t *testing.T) {
 func TestStateToken(t *testing.T) {
 	assert := assert.New(t)
 
-	_, nonce := Nonce()
+	nonce, _ := Nonce()
 	token := stateToken(nonce)
 	assert.Regexp(`^[0-9a-f]{32}$`, token, "state token should be 32 hex characters")
 	assert.Equal(token, stateToken(nonce), "state token should be deterministic")
 	assert.NotEqual(nonce, token, "state token should differ from the nonce")
 
-	_, other := Nonce()
+	other, _ := Nonce()
 	assert.NotEqual(token, stateToken(other), "state token should depend on the nonce")
 
 	// Pinned, since replicas must agree on it for a login started on one to
@@ -849,11 +849,11 @@ func TestDeriveFlowParams(t *testing.T) {
 
 func TestAuthNonce(t *testing.T) {
 	assert := assert.New(t)
-	err, nonce1 := Nonce()
+	nonce1, err := Nonce()
 	assert.Nil(err, "error generating nonce")
 	assert.Len(nonce1, 32, "length should be 32 chars")
 
-	err, nonce2 := Nonce()
+	nonce2, err := Nonce()
 	assert.Nil(err, "error generating nonce")
 	assert.Len(nonce2, 32, "length should be 32 chars")
 

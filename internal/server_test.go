@@ -1168,7 +1168,7 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	// oldest CSRF cookies past maxCSRFCookies). "auth-no-redirect" must never
 	// do that, or it would break an interactive login happening in another tab
 	// of the same browser.
-	_, nonce := Nonce()
+	nonce, _ := Nonce()
 	inFlight := MakeCSRFCookie(newHTTPRequest("GET", "http://example.com/"), nonce)
 
 	req := newHTTPRequest("GET", "http://example.com/api/v2/thing")

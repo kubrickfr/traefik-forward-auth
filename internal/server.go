@@ -646,7 +646,7 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 		}
 	} else {
 		unauthorized = func(w http.ResponseWriter) {
-			http.Error(w, "Unauthorized", 401)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		}
 	}
 
@@ -717,7 +717,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			logger.WithFields(logrus.Fields{
 				"error": err,
 			}).Warn("Error validating state")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -725,7 +725,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		c, err := FindCSRFCookie(r, state)
 		if err != nil {
 			logger.Info("Missing csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -736,7 +736,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 				"error":       err,
 				"csrf_cookie": c.Name,
 			}).Warn("Error validating csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -752,7 +752,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 				"csrf_cookie": c.Name,
 				"provider":    logValue(providerName),
 			}).Warn("Invalid provider in csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -765,7 +765,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			logger.WithFields(logrus.Fields{
 				"received_redirect": logValue(redirect),
 			}).Warnf("Invalid redirect in CSRF. %s", logValue(err.Error()))
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -782,7 +782,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		if authError != "" {
 			// Other errors such as provider server error
 			logger.WithField("provider_error", logValue(authError)).Error("Authorize failed with provider")
-			http.Error(w, "Provider error", 500)
+			http.Error(w, "Provider error", http.StatusInternalServerError)
 			return
 		}
 
@@ -791,7 +791,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"), flow)
 		if err != nil {
 			logger.WithField("error", err).Error("Code exchange failed with provider")
-			http.Error(w, "Service unavailable", 503)
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -805,12 +805,12 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 				"error":    err,
 				"provider": providerName,
 			}).Warn("ID token does not belong to the login flow")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 		if err != nil {
 			logger.WithField("error", err).Error("Error getting user")
-			http.Error(w, "Service unavailable", 503)
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -818,7 +818,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		userinfo, err = token.LimitFields(userinfo, config.InfoFields)
 		if err != nil {
 			logger.WithField("error", err).Error("Error limiting fields from raw userinfo")
-			http.Error(w, "Internal server error", 500)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
@@ -826,7 +826,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		cookie, err := makeCookie(r, userinfo)
 		if err != nil {
 			logger.WithField("error", err).Error("Error making cookie")
-			http.Error(w, "Internal server error", 500)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		http.SetCookie(w, cookie)
@@ -925,10 +925,10 @@ const maxCSRFCookies = 5
 
 func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *http.Request, p provider.Provider, returnUrl string, allowPrompt bool) {
 	// Error indicates no cookie, generate nonce
-	err, nonce := Nonce()
+	nonce, err := Nonce()
 	if err != nil {
 		logger.WithField("error", err).Error("Error generating nonce")
-		http.Error(w, "Service unavailable", 503)
+		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
