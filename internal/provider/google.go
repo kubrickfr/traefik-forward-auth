@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+
+	"golang.org/x/oauth2"
 )
 
 // Google provider
@@ -15,6 +17,11 @@ type Google struct {
 	Scope string
 	// Prompt defines list of OpenID prompt options. Space separated.
 	Prompt string `mapstructure:"prompt"`
+	// PKCE sends a PKCE challenge, RFC 7636, with every authorization request
+	// and its verifier with the token request, see FlowParams. It is on by
+	// default through the viper default config.go sets; the zero value, which
+	// a struct literal gets, and only tests build providers that way, is off.
+	PKCE bool `mapstructure:"pkce"`
 
 	LoginURL *url.URL
 	TokenURL *url.URL
@@ -57,7 +64,11 @@ func (g *Google) Setup() error {
 // The configured prompt is only sent when allowPrompt is set: the callback
 // retries a login that failed with login_required and the like without it,
 // and sending it regardless would fail the retry the same way, in a loop.
-func (g *Google) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
+//
+// No nonce is sent: the user is read from the user info endpoint with the
+// access token, not from an ID token, so there is nothing to check it in, and
+// the flow binds the login through PKCE only.
+func (g *Google) GetLoginURL(redirectURI, state string, flow FlowParams, allowPrompt bool) string {
 	q := url.Values{}
 	q.Set("client_id", g.ClientID)
 	q.Set("response_type", "code")
@@ -67,6 +78,10 @@ func (g *Google) GetLoginURL(redirectURI, state string, allowPrompt bool) string
 	}
 	q.Set("redirect_uri", redirectURI)
 	q.Set("state", state)
+	if g.PKCE && flow.PKCEVerifier != "" {
+		q.Set("code_challenge", oauth2.S256ChallengeFromVerifier(flow.PKCEVerifier))
+		q.Set("code_challenge_method", "S256")
+	}
 
 	var u url.URL
 	u = *g.LoginURL
@@ -76,13 +91,16 @@ func (g *Google) GetLoginURL(redirectURI, state string, allowPrompt bool) string
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (g *Google) ExchangeCode(redirectURI, code string) (string, error) {
+func (g *Google) ExchangeCode(redirectURI, code string, flow FlowParams) (string, error) {
 	form := url.Values{}
 	form.Set("client_id", g.ClientID)
 	form.Set("client_secret", g.ClientSecret)
 	form.Set("grant_type", "authorization_code")
 	form.Set("redirect_uri", redirectURI)
 	form.Set("code", code)
+	if g.PKCE && flow.PKCEVerifier != "" {
+		form.Set("code_verifier", flow.PKCEVerifier)
+	}
 
 	res, err := httpClient.PostForm(g.TokenURL.String(), form)
 	if err != nil {
@@ -102,7 +120,7 @@ func (g *Google) ExchangeCode(redirectURI, code string) (string, error) {
 }
 
 // GetUser uses the given token and returns a userID located at the json path
-func (g *Google) GetUser(token string) (any, error) {
+func (g *Google) GetUser(token string, _ FlowParams) (any, error) {
 	req, err := http.NewRequest("GET", g.UserURL.String(), nil)
 	if err != nil {
 		return "", err

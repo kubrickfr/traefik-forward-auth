@@ -9,6 +9,11 @@ import (
 	"golang.org/x/oauth2"
 )
 
+// ErrNonceMismatch is the error GetUser returns for an ID token whose nonce is
+// not that of the login flow, as when the authorization code it was issued
+// for came from another flow
+var ErrNonceMismatch = errors.New("id_token nonce does not match the login flow")
+
 // OIDC provider
 type OIDC struct {
 	IssuerURL    string `mapstructure:"issuer-url"`
@@ -60,14 +65,19 @@ func (o *OIDC) Setup() error {
 	return nil
 }
 
-// GetLoginURL provides the login url for the given redirect uri and state
-func (o *OIDC) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
-	return o.OAuthGetLoginURL(redirectURI, state, allowPrompt)
+// GetLoginURL provides the login url for the given redirect uri and state,
+// with the nonce of the flow, for the ID token to carry back, see GetUser
+func (o *OIDC) GetLoginURL(redirectURI, state string, flow FlowParams, allowPrompt bool) string {
+	var extra []oauth2.AuthCodeOption
+	if flow.Nonce != "" {
+		extra = append(extra, oidc.Nonce(flow.Nonce))
+	}
+	return o.OAuthGetLoginURL(redirectURI, state, flow, allowPrompt, extra...)
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (o *OIDC) ExchangeCode(redirectURI, code string) (string, error) {
-	token, err := o.OAuthExchangeCode(redirectURI, code)
+func (o *OIDC) ExchangeCode(redirectURI, code string, flow FlowParams) (string, error) {
+	token, err := o.OAuthExchangeCode(redirectURI, code, flow)
 	if err != nil {
 		return "", err
 	}
@@ -81,8 +91,9 @@ func (o *OIDC) ExchangeCode(redirectURI, code string) (string, error) {
 	return rawIDToken, nil
 }
 
-// GetUser uses the given token and returns a complete provider.User object
-func (o *OIDC) GetUser(token string) (any, error) {
+// GetUser verifies the given ID token and returns its claims. It returns
+// ErrNonceMismatch unless the nonce of the token is that of the flow.
+func (o *OIDC) GetUser(token string, flow FlowParams) (any, error) {
 	ctx, cancel := context.WithDeadline(o.ctx, time.Now().Add(5*time.Second))
 	defer cancel()
 
@@ -90,6 +101,14 @@ func (o *OIDC) GetUser(token string) (any, error) {
 	idToken, err := o.verifier.Verify(ctx, token)
 	if err != nil {
 		return nil, err
+	}
+
+	// Verify leaves the nonce to the caller. Compare it whatever the flow
+	// holds, so that a token without one is refused where one was sent, and a
+	// token with one where none was: either way, it was not issued for this
+	// flow.
+	if idToken.Nonce != flow.Nonce {
+		return nil, ErrNonceMismatch
 	}
 
 	// Extract custom claims

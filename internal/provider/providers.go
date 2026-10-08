@@ -79,12 +79,34 @@ type Providers struct {
 }
 
 // Provider is used to authenticate users
+//
+// The flow passed to GetLoginURL, ExchangeCode and GetUser is that of one login
+// flow: the caller derives it when it starts the flow, and again, identically,
+// when the provider sends the user back to the callback.
 type Provider interface {
 	Name() string
-	GetLoginURL(redirectURI, state string, allowPrompt bool) string
-	ExchangeCode(redirectURI, code string) (string, error)
-	GetUser(token string) (any, error)
+	GetLoginURL(redirectURI, state string, flow FlowParams, allowPrompt bool) string
+	ExchangeCode(redirectURI, code string, flow FlowParams) (string, error)
+	GetUser(token string, flow FlowParams) (any, error)
 	Setup() error
+}
+
+// FlowParams holds the values that bind one login flow to the browser that
+// started it, so that an authorization code or ID token issued for another
+// flow is refused, even when replayed with the valid state and CSRF cookie of
+// a flow of the attacker's own. An empty field leaves out what it is for.
+type FlowParams struct {
+	// PKCEVerifier is the PKCE code verifier of the flow, RFC 7636: its S256
+	// challenge goes with the authorization request, and the verifier itself
+	// with the token request, so that the provider redeems the code only for
+	// the client that requested it. Providers send it only when their "pkce"
+	// option is set. It is a secret of the flow and must never be logged.
+	PKCEVerifier string
+	// Nonce is the OpenID Connect nonce of the flow, which the OIDC provider
+	// sends with the authorization request and requires the ID token to carry
+	// back, whatever its "pkce" option; empty, it requires the ID token to
+	// carry none. It is not a secret, the login URL carries it in the clear.
+	Nonce string
 }
 
 type token struct {
@@ -96,6 +118,15 @@ type OAuthProvider struct {
 	Scopes   []string `mapstructure:"scopes"`
 	Prompt   string   `mapstructure:"prompt"`
 	Resource string   `mapstructure:"resource"`
+	// PKCE sends a PKCE challenge, RFC 7636, with every authorization request
+	// and its verifier with the token request, see FlowParams. It is on by
+	// default through the viper default config.go sets; the zero value, which
+	// a struct literal gets, and only tests build providers that way, is off.
+	// A provider that does not support PKCE ignores both, as RFC 6749 has it
+	// do with unknown parameters, but then does not bind the code either; turn
+	// this off only for a provider that rejects them. The OIDC provider binds
+	// the ID token with the nonce either way.
+	PKCE bool `mapstructure:"pkce"`
 
 	Config *oauth2.Config
 	ctx    context.Context
@@ -109,8 +140,10 @@ func (p *OAuthProvider) ConfigCopy(redirectURI string) oauth2.Config {
 	return config
 }
 
-// OAuthGetLoginURL provides a base "GetLoginURL" for proiders using OAauth2
-func (p *OAuthProvider) OAuthGetLoginURL(redirectURI, state string, allowPrompt bool) string {
+// OAuthGetLoginURL provides a base "GetLoginURL" for proiders using OAauth2.
+// It adds the PKCE challenge of the flow when PKCE is on, then the extra
+// options of the provider.
+func (p *OAuthProvider) OAuthGetLoginURL(redirectURI, state string, flow FlowParams, allowPrompt bool, extra ...oauth2.AuthCodeOption) string {
 	config := p.ConfigCopy(redirectURI)
 
 	var options []oauth2.AuthCodeOption
@@ -120,13 +153,23 @@ func (p *OAuthProvider) OAuthGetLoginURL(redirectURI, state string, allowPrompt 
 	if p.Resource != "" {
 		options = append(options, oauth2.SetAuthURLParam("resource", p.Resource))
 	}
+	if p.PKCE && flow.PKCEVerifier != "" {
+		options = append(options, oauth2.S256ChallengeOption(flow.PKCEVerifier))
+	}
+	options = append(options, extra...)
 
 	return config.AuthCodeURL(state, options...)
 }
 
-// OAuthExchangeCode provides a base "ExchangeCode" for proiders using OAauth2
-func (p *OAuthProvider) OAuthExchangeCode(redirectURI, code string) (*oauth2.Token, error) {
+// OAuthExchangeCode provides a base "ExchangeCode" for proiders using OAauth2.
+// It sends the PKCE verifier of the flow when PKCE is on.
+func (p *OAuthProvider) OAuthExchangeCode(redirectURI, code string, flow FlowParams) (*oauth2.Token, error) {
 	config := p.ConfigCopy(redirectURI)
+
+	var options []oauth2.AuthCodeOption
+	if p.PKCE && flow.PKCEVerifier != "" {
+		options = append(options, oauth2.VerifierOption(flow.PKCEVerifier))
+	}
 
 	ctx, cancel := context.WithDeadline(p.ctx, time.Now().Add(5*time.Second))
 	defer cancel()
@@ -138,7 +181,7 @@ func (p *OAuthProvider) OAuthExchangeCode(redirectURI, code string) (*oauth2.Tok
 	// bound. The oauth2 library checks the status and bounds the body itself.
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
-	token, err := config.Exchange(ctx, code)
+	token, err := config.Exchange(ctx, code, options...)
 	if err != nil {
 		return nil, sanitizeRetrieveError(err)
 	}

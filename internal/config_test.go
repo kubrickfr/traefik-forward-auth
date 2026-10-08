@@ -55,6 +55,11 @@ providers:
 
 	assert.Equal("select_account", c.Providers.Google.Prompt)
 
+	// PKCE is on for every provider
+	assert.True(c.Providers.Google.PKCE, "providers.google.pkce should default to true")
+	assert.True(c.Providers.OIDC.PKCE, "providers.oidc.pkce should default to true")
+	assert.True(c.Providers.GenericOAuth.PKCE, "providers.generic-oauth.pkce should default to true")
+
 	assert.Len(c.TrustedIPAddresses, 0)
 
 	assert.Equal(map[string]*Rule{
@@ -224,6 +229,44 @@ func TestConfigParseEnvironment(t *testing.T) {
 		"test1.com",
 		"example.org",
 	}, c.CookieDomains, "array variable should be read from environment COOKIE_DOMAINS")
+}
+
+func TestConfigPKCE(t *testing.T) {
+	t.Run("yaml", func(t *testing.T) {
+		assert := assert.New(t)
+		tmpConfigFile := prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+    pkce: false
+`)
+		c, err := NewConfig(tmpConfigFile)
+		require.NoError(t, err)
+
+		assert.False(c.Providers.Google.PKCE, "providers.google.pkce should be read from yaml")
+		assert.True(c.Providers.OIDC.PKCE, "other providers should keep the default")
+		assert.True(c.Providers.GenericOAuth.PKCE, "other providers should keep the default")
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		assert := assert.New(t)
+		tmpConfigFile := prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+`)
+		t.Setenv("PROVIDERS_OIDC_PKCE", "false")
+		c, err := NewConfig(tmpConfigFile)
+		require.NoError(t, err)
+
+		assert.False(c.Providers.OIDC.PKCE, "PROVIDERS_OIDC_PKCE should be read from the environment")
+		assert.True(c.Providers.Google.PKCE, "other providers should keep the default")
+		assert.True(c.Providers.GenericOAuth.PKCE, "other providers should keep the default")
+	})
 }
 
 func TestConfigTransformation(t *testing.T) {

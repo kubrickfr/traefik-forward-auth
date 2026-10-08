@@ -3,6 +3,7 @@ package provider
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"net/http"
@@ -40,14 +41,14 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	defer server.Close()
 
 	// Check url
-	uri, err := url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err := url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", testFlow, false))
 	assert.Nil(err)
 	assert.Equal(serverURL.Scheme, uri.Scheme)
 	assert.Equal(serverURL.Host, uri.Host)
 	assert.Equal("/auth", uri.Path)
 
-	// Check query string
-	qs := uri.Query()
+	// Check query string: the challenge and the nonce of the flow
+	qs := withoutFlowParams(t, uri.Query(), true, true)
 	expectedQs := url.Values{
 		"client_id":     []string{"idtest"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
@@ -66,14 +67,14 @@ func TestOIDCGetLoginURL(t *testing.T) {
 	provider.Resource = "resourcetest"
 
 	// Check url
-	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", testFlow, false))
 	assert.Nil(err)
 	assert.Equal(serverURL.Scheme, uri.Scheme)
 	assert.Equal(serverURL.Host, uri.Host)
 	assert.Equal("/auth", uri.Path)
 
 	// Check query string
-	qs = uri.Query()
+	qs = withoutFlowParams(t, uri.Query(), true, true)
 	expectedQs = url.Values{
 		"client_id":     []string{"idtest"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
@@ -86,23 +87,51 @@ func TestOIDCGetLoginURL(t *testing.T) {
 
 	// Calling the method should not modify the underlying config
 	assert.Equal("", provider.Config.RedirectURL)
+
+	// Without PKCE, the nonce is still sent, as GetUser still checks it
+	provider.PKCE = false
+	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", testFlow, false))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, true))
+
+	// Without a flow, neither is
+	provider.PKCE = true
+	uri, err = url.Parse(provider.GetLoginURL("http://example.com/_oauth", "state", FlowParams{}, false))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, false))
 }
 
 func TestOIDCExchangeCode(t *testing.T) {
-	assert := assert.New(t)
+	for _, tc := range []struct {
+		name     string
+		pkce     bool
+		verifier string
+	}{
+		{name: "pkce", pkce: true, verifier: testFlow.PKCEVerifier},
+		{name: "pkce off", pkce: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
 
-	provider, server, _, _ := setupOIDCTest(t, map[string]map[string]string{
-		"token": {
-			"code":         "code",
-			"grant_type":   "authorization_code",
-			"redirect_uri": "http://example.com/_oauth",
-		},
-	})
-	defer server.Close()
+			body := map[string]string{
+				"code":         "code",
+				"grant_type":   "authorization_code",
+				"redirect_uri": "http://example.com/_oauth",
+			}
+			if tc.verifier != "" {
+				body["code_verifier"] = tc.verifier
+			}
+			provider, server, _, _ := setupOIDCTest(t, map[string]map[string]string{
+				"token": body,
+			})
+			defer server.Close()
+			provider.PKCE = tc.pkce
 
-	token, err := provider.ExchangeCode("http://example.com/_oauth", "code")
-	assert.Nil(err)
-	assert.Equal("id_123456789", token)
+			token, err := provider.ExchangeCode("http://example.com/_oauth", "code", testFlow)
+			assert.Nil(err)
+			assert.Equal("id_123456789", token)
+		})
+	}
 }
 
 func TestOIDCGetUser(t *testing.T) {
@@ -118,14 +147,76 @@ func TestOIDCGetUser(t *testing.T) {
 		"aud": "idtest",
 		"sub": "1",
 		"email": "example@example.com",
-		"email_verified": true
+		"email_verified": true,
+		"nonce": "`+testFlow.Nonce+`"
 	}`))
 
 	// Get user
-	userinfo, err := provider.GetUser(token)
+	userinfo, err := provider.GetUser(token, testFlow)
 	assert.Nil(err)
 
 	assert.Equal("example@example.com", userinfo.(m)["email"])
+}
+
+func TestOIDCGetUserNonce(t *testing.T) {
+	provider, server, serverURL, key := setupOIDCTest(t, nil)
+	defer server.Close()
+
+	// idToken signs an ID token for the provider with the given nonce claim,
+	// or none if nonce is nil
+	idToken := func(t *testing.T, nonce *string) string {
+		claims := m{
+			"iss":   serverURL.String(),
+			"exp":   time.Now().Add(time.Hour).Unix(),
+			"aud":   "idtest",
+			"sub":   "1",
+			"email": "example@example.com",
+		}
+		if nonce != nil {
+			claims["nonce"] = *nonce
+		}
+		payload, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key.sign(t, payload)
+	}
+	other := "another-flow"
+
+	for _, tc := range []struct {
+		name    string
+		nonce   *string
+		flow    FlowParams
+		wantErr error
+	}{
+		{name: "matching nonce", nonce: &testFlow.Nonce, flow: testFlow},
+		{name: "missing nonce", nonce: nil, flow: testFlow, wantErr: ErrNonceMismatch},
+		{name: "nonce of another flow", nonce: &other, flow: testFlow, wantErr: ErrNonceMismatch},
+		{name: "nonce where none was sent", nonce: &testFlow.Nonce, flow: FlowParams{}, wantErr: ErrNonceMismatch},
+		// Only a flow without a nonce accepts a token without one
+		{name: "no nonce either way", nonce: nil, flow: FlowParams{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userinfo, err := provider.GetUser(idToken(t, tc.nonce), tc.flow)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				assert.Nil(t, userinfo, "no claims should be returned with the error")
+				return
+			}
+			if assert.NoError(t, err) {
+				assert.Equal(t, "example@example.com", userinfo.(m)["email"])
+			}
+		})
+	}
+
+	// The nonce is checked only once the token is verified: a forged one
+	// fails verification, whatever its nonce
+	forged := idToken(t, &testFlow.Nonce)
+	forged = forged[:len(forged)-4] + "AAAA"
+	_, err := provider.GetUser(forged, testFlow)
+	if assert.Error(t, err) {
+		assert.NotErrorIs(t, err, ErrNonceMismatch)
+	}
 }
 
 // Utils
@@ -160,6 +251,7 @@ func setupOIDCTest(t *testing.T, bodyValues map[string]map[string]string) (*OIDC
 		IssuerURL:    serverURL.String(),
 		OAuthProvider: OAuthProvider{
 			Scopes: []string{"profile", "email"},
+			PKCE:   true,
 		},
 	}
 

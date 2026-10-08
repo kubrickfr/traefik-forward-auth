@@ -1,6 +1,7 @@
 package tfa
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -282,6 +283,10 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			return
 		}
 
+		// Derive what binds the flow to this browser from the nonce the
+		// cookie holds, as authRedirect did from the one it minted
+		flow := DeriveFlowParams(config.secretBytes, c.Value)
+
 		// Get provider
 		p, err := config.GetProvider(providerName)
 		if err != nil {
@@ -311,6 +316,9 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		authError := r.URL.Query().Get("error")
 		if authError == "login_required" || authError == "consent_required" || authError == "interaction_required" {
 			// Retry without the 'prompt' parameter (which was possibly 'none' or some other value)
+			// The retry is a login flow of its own: authRedirect mints a fresh
+			// nonce, and so a fresh PKCE verifier and OIDC nonce, rather than
+			// reuse the flow derived above.
 			s.authRedirect(logger, w, r, p, redirect, false)
 			return
 		}
@@ -321,8 +329,9 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			return
 		}
 
-		// Exchange code for token
-		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"))
+		// Exchange code for token. The provider refuses a code issued for
+		// another flow, if it enforces PKCE, with an error like any other.
+		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"), flow)
 		if err != nil {
 			logger.WithField("error", err).Error("Code exchange failed with provider")
 			http.Error(w, "Service unavailable", 503)
@@ -330,7 +339,18 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		}
 
 		// Get userinfo
-		userinfo, err := p.GetUser(oauthToken)
+		userinfo, err := p.GetUser(oauthToken, flow)
+		if errors.Is(err, provider.ErrNonceMismatch) {
+			// The ID token was not issued for this login flow: the code most
+			// likely comes from the login of another browser, replayed here.
+			// An OIDC provider that drops the nonce fails every login here.
+			logger.WithFields(logrus.Fields{
+				"error":    err,
+				"provider": providerName,
+			}).Warn("ID token does not belong to the login flow")
+			http.Error(w, "Not authorized", 401)
+			return
+		}
 		if err != nil {
 			logger.WithField("error", err).Error("Error getting user")
 			http.Error(w, "Service unavailable", 503)
@@ -479,9 +499,16 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 			"\"insecure-cookie\" config option to permit cookies via http.")
 	}
 
+	// Bind the flow to this browser: the login URL carries the PKCE challenge
+	// and the OIDC nonce derived from the nonce in the CSRF cookie, which the
+	// callback derives again. Neither is a secret, so the login URL may still
+	// be logged below. The verifier is one, and only goes to the token
+	// endpoint.
+	flow := DeriveFlowParams(config.secretBytes, nonce)
+
 	// Forward them on. 303 rather than 307, which would have the browser
 	// replay an unauthenticated POST, body included, to the provider.
-	loginURL := p.GetLoginURL(redirectUri(r), MakeState(returnUrl, p, nonce), allowPrompt)
+	loginURL := p.GetLoginURL(redirectUri(r), MakeState(returnUrl, p, nonce), flow, allowPrompt)
 	http.Redirect(w, r, loginURL, http.StatusSeeOther)
 
 	logger.WithFields(logrus.Fields{

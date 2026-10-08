@@ -1,8 +1,10 @@
 package tfa
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -367,9 +369,50 @@ func MakeState(returnUrl string, p provider.Provider, nonce string) string {
 // cookie. The state therefore carries this token, from which the nonce cannot
 // be recovered, and the callback checks the cookie against the state by
 // hashing the nonce the cookie holds.
+//
+// The PKCE verifier and the OIDC nonce of the flow are derived from the
+// nonce, see DeriveFlowParams. Were the state to carry it, anyone who captured
+// a callback URL, its authorization code unredeemed, could set the matching
+// CSRF cookie in a browser of their own, replay the callback there, and have
+// the server derive the verifier and the nonce of the victim's flow for them,
+// which would defeat both.
 func stateToken(nonce string) string {
 	sum := sha256.Sum256([]byte(nonce))
 	return hex.EncodeToString(sum[:])[:32]
+}
+
+// DeriveFlowParams derives the values that bind the login flow with the given
+// nonce to the browser that started it, see provider.FlowParams, keyed by
+// secret, the one auth cookies are signed with:
+//   - the PKCE verifier is the HMAC-SHA256 of "pkce:" and the nonce, base64url
+//     encoded without padding: 43 characters of the unreserved set, the
+//     encoding of 32 octets that RFC 7636 section 4.1 recommends;
+//   - the OIDC nonce is the HMAC-SHA256 of "nonce:" and the nonce, hex encoded.
+//
+// The gateway keeps no state between the redirect to the provider and the
+// callback, so it derives both from the nonce on each side instead of storing
+// them: authRedirect from the nonce it mints, and the callback from the one
+// the CSRF cookie holds, once ValidateCSRFCookie has matched it to the state.
+// Only the browser that started the flow holds that nonce, see stateToken,
+// and only the gateway, and its replicas, which share the secret, can derive
+// anything from it.
+//
+// The labels keep the two apart: the OIDC nonce goes to the provider in the
+// clear, and must say nothing about the verifier. Neither input can be taken
+// for the signing input of an auth cookie either, which, made of base64url
+// and a dot, never holds a colon.
+func DeriveFlowParams(secret []byte, nonce string) provider.FlowParams {
+	return provider.FlowParams{
+		PKCEVerifier: base64.RawURLEncoding.EncodeToString(flowMAC(secret, "pkce:", nonce)),
+		Nonce:        hex.EncodeToString(flowMAC(secret, "nonce:", nonce)),
+	}
+}
+
+// flowMAC returns the HMAC-SHA256 of label and nonce, keyed by secret
+func flowMAC(secret []byte, label, nonce string) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(label + nonce))
+	return mac.Sum(nil)
 }
 
 // ValidateState checks whether the state is of right length.

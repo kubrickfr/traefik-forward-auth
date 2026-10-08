@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,11 +14,48 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/oauth2"
 )
 
 // Utilities
 
 type m = map[string]any
+
+// testFlow is the login flow the tests bind requests to. The verifier and its
+// S256 challenge are the example of RFC 7636 appendix B.
+var testFlow = FlowParams{
+	PKCEVerifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+	Nonce:        "n-0S6_WzA2Mj",
+}
+
+// testChallenge is the S256 challenge of the verifier of testFlow
+const testChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+// withoutFlowParams returns a copy of qs without the parameters that bind a
+// login URL to its flow, and asserts which of them it carried: the PKCE
+// challenge of testFlow if challenge is set, and its nonce if nonce is
+func withoutFlowParams(t *testing.T, qs url.Values, challenge, nonce bool) url.Values {
+	t.Helper()
+	qs = maps.Clone(qs)
+
+	if challenge {
+		assert.Equal(t, []string{testChallenge}, qs["code_challenge"], "login URL should carry the challenge of the flow")
+		assert.Equal(t, []string{"S256"}, qs["code_challenge_method"], "login URL should carry the S256 method")
+	} else {
+		assert.NotContains(t, qs, "code_challenge", "login URL should carry no challenge")
+		assert.NotContains(t, qs, "code_challenge_method", "login URL should carry no challenge method")
+	}
+	if nonce {
+		assert.Equal(t, []string{testFlow.Nonce}, qs["nonce"], "login URL should carry the nonce of the flow")
+	} else {
+		assert.NotContains(t, qs, "nonce", "login URL should carry no nonce")
+	}
+
+	delete(qs, "code_challenge")
+	delete(qs, "code_challenge_method")
+	delete(qs, "nonce")
+	return qs
+}
 
 type OAuthServer struct {
 	t    *testing.T
@@ -182,6 +220,12 @@ func TestHTTPClient(t *testing.T) {
 	if assert.NotNil(httpClient.CheckRedirect, "redirects should not be followed") {
 		assert.ErrorIs(httpClient.CheckRedirect(nil, nil), http.ErrUseLastResponse)
 	}
+}
+
+func TestTestFlow(t *testing.T) {
+	// The tests compare the login URLs with the challenge of RFC 7636
+	// appendix B, which the library has to agree with
+	assert.Equal(t, testChallenge, oauth2.S256ChallengeFromVerifier(testFlow.PKCEVerifier))
 }
 
 func TestIsErrorCode(t *testing.T) {

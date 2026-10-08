@@ -2,6 +2,8 @@ package tfa
 
 import (
 	"cmp"
+	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -783,6 +785,49 @@ func TestStateToken(t *testing.T) {
 	// Pinned, since replicas must agree on it for a login started on one to
 	// complete on another
 	assert.Equal("e1b85b27d6bcb05846c18e6a48f118e8", stateToken("12345678901234567890123456789012"))
+}
+
+func TestDeriveFlowParams(t *testing.T) {
+	assert := assert.New(t)
+
+	secret := []byte("test-secret-at-least-32-bytes-long")
+	const nonce = "12345678901234567890123456789012"
+
+	flow := DeriveFlowParams(secret, nonce)
+
+	// RFC 7636 section 4.1: 43 to 128 characters of the unreserved set, and
+	// 32 random octets, base64url encoded, make 43
+	assert.Regexp(`^[A-Za-z0-9_-]{43}$`, flow.PKCEVerifier)
+	assert.Regexp(`^[0-9a-f]{64}$`, flow.Nonce)
+
+	// The same on every call, as the callback derives it again
+	assert.Equal(flow, DeriveFlowParams(secret, nonce), "derivation should be deterministic")
+	assert.Equal(flow, DeriveFlowParams(append([]byte(nil), secret...), nonce), "derivation should depend on the secret's value only")
+
+	// Each depends on the nonce and on the secret
+	other := DeriveFlowParams(secret, "abcdefabcdefabcdefabcdefabcdefab")
+	assert.NotEqual(flow.PKCEVerifier, other.PKCEVerifier, "a different nonce should change the verifier")
+	assert.NotEqual(flow.Nonce, other.Nonce, "a different nonce should change the OIDC nonce")
+	other = DeriveFlowParams([]byte("another-secret-at-least-32-bytes-long"), nonce)
+	assert.NotEqual(flow.PKCEVerifier, other.PKCEVerifier, "a different secret should change the verifier")
+	assert.NotEqual(flow.Nonce, other.Nonce, "a different secret should change the OIDC nonce")
+
+	// The two are kept apart, and neither is the nonce they derive from. The
+	// verifier, decoded, is not the MAC the OIDC nonce encodes either.
+	assert.NotEqual(flow.PKCEVerifier, flow.Nonce)
+	assert.NotEqual(nonce, flow.PKCEVerifier)
+	assert.NotEqual(nonce, flow.Nonce)
+	assert.NotContains(flow.Nonce, nonce)
+	assert.NotContains(flow.PKCEVerifier, nonce)
+	raw, err := base64.RawURLEncoding.DecodeString(flow.PKCEVerifier)
+	require.NoError(t, err)
+	assert.NotEqual(flow.Nonce, hex.EncodeToString(raw), "the verifier and the OIDC nonce should use different labels")
+
+	// Pinned, since replicas must agree on it for a login started on one to
+	// complete on another: HMAC-SHA256 of "pkce:" and of "nonce:" followed by
+	// the nonce, keyed by the secret
+	assert.Equal("HRTMI2Q54E9vodcNHjnK_Vv-pKdqhT6Aas4bqc3ILTA", flow.PKCEVerifier)
+	assert.Equal("fb20a1bc0f1e9a238a23807911ae765883d48d5b29b021aba247999bc82c9e09", flow.Nonce)
 }
 
 func TestAuthNonce(t *testing.T) {
