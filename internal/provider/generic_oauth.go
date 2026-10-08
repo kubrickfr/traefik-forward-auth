@@ -2,10 +2,10 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"golang.org/x/oauth2"
 )
@@ -82,16 +82,21 @@ func (o *GenericOAuth) GetUser(token string) (any, error) {
 		req.URL.RawQuery = q.Encode()
 	}
 
-	client := &http.Client{}
-	res, err := client.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
-		return "", err
+		// The *url.Error from Do quotes the request URL, which carries the
+		// access token when TokenStyle is "query", and the callback logs this
+		// error. Keep only the cause; the URL is the configured one anyway.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return "", fmt.Errorf("user info request failed: %w", err)
 	}
 	defer res.Body.Close()
 
 	var userinfo any
-	err = json.NewDecoder(res.Body).Decode(&userinfo)
-	if err != nil {
+	if err := decodeResponse(res, "user info endpoint", &userinfo); err != nil {
 		return "", err
 	}
 	return userinfo, nil

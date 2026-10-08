@@ -33,13 +33,14 @@ func initConfigs(args []string) (*tfa.Config, *logrus.Logger) {
 // Timeouts are deliberately tight: this endpoint is called by a local proxy
 // for every request it forwards, it never reads a body and never writes one
 // beyond a redirect, and the only slow thing a handler does is the auth
-// callback's two provider calls. The OIDC provider caps those at 5 seconds
-// each, and the write timeout has to outlast that. The Google and
-// generic-oauth clients do not bound them yet, and the write timeout cannot
-// do it for them: once it expires the response fails, but the handler keeps
-// waiting on the provider. Without these timeouts a single stalled client
-// holds a goroutine and its connection forever, which is a free denial of
-// service against the gateway that fronts every protected service.
+// callback's two provider calls. Every provider bounds those itself, OIDC at
+// 5 seconds per call and Google and generic-oauth at 10 seconds per call at
+// most, and the write timeout has to outlast both calls back to back. It
+// could not bound them on the providers' behalf: once it expires the response
+// fails, but the handler keeps waiting on the provider. Without these
+// timeouts a single stalled client holds a goroutine and its connection
+// forever, which is a free denial of service against the gateway that fronts
+// every protected service.
 func newHTTPServer(cfg *tfa.Config, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Port),

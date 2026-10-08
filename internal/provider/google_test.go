@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -150,4 +152,94 @@ func TestGoogleGetUser(t *testing.T) {
 		"id":             "1",
 		"verified_email": true,
 	}, userinfo)
+}
+
+func TestGoogleExchangeCodeFailures(t *testing.T) {
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "error status",
+			handler: serveStatus(500, `{"error":"invalid_grant","error_description":"secret-detail"}`),
+			wantErr: "token endpoint returned HTTP 500",
+		},
+		{
+			name:    "missing token",
+			handler: serveStatus(200, `{"token_type":"Bearer"}`),
+			wantErr: "token endpoint response has no access_token",
+		},
+		{
+			name:    "oversized body",
+			handler: serveOversized("access_token"),
+			wantErr: "token endpoint response exceeds 1048576 bytes",
+		},
+		{
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, googleExchangeCode)
+}
+
+func TestGoogleExchangeCodeDoesNotFollowRedirect(t *testing.T) {
+	assertRedirectNotFollowed(t, http.StatusTemporaryRedirect, "token endpoint returned HTTP 307", googleExchangeCode)
+}
+
+func TestGoogleGetUserFailures(t *testing.T) {
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "unauthorized",
+			handler: serveStatus(401, `{"error":{"code":401,"message":"secret-detail"}}`),
+			wantErr: "user info endpoint returned HTTP 401",
+		},
+		{
+			name:    "oversized body",
+			handler: serveOversized("id"),
+			wantErr: "user info endpoint response exceeds 1048576 bytes",
+		},
+		{
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, googleGetUser)
+}
+
+func TestGoogleGetUserDoesNotFollowRedirect(t *testing.T) {
+	assertRedirectNotFollowed(t, http.StatusFound, "user info endpoint returned HTTP 302", googleGetUser)
+}
+
+func TestGoogleGetUserEndlessBody(t *testing.T) {
+	// The short timeout only limits the damage if the read is not bounded:
+	// the call must stop at the size limit, long before the timeout would
+	shortenClientTimeout(t)
+	u := newProviderServer(t, serveEndless("id"))
+
+	start := time.Now()
+	err := googleGetUser(t, u)
+	elapsed := time.Since(start)
+
+	assert.ErrorContains(t, err, "user info endpoint response exceeds 1048576 bytes")
+	assert.Less(t, elapsed, time.Second, "call should stop reading at the size limit")
+}
+
+// googleExchangeCode exchanges a code with a Google provider whose token
+// endpoint is served at u
+func googleExchangeCode(t *testing.T, u *url.URL) error {
+	p := Google{
+		ClientID:     "idtest",
+		ClientSecret: "sectest",
+		TokenURL:     u.JoinPath("/token"),
+	}
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	assert.Empty(t, token)
+	return err
+}
+
+// googleGetUser fetches the user info from a Google provider whose user info
+// endpoint is served at u
+func googleGetUser(t *testing.T, u *url.URL) error {
+	p := Google{UserURL: u.JoinPath("/userinfo")}
+	_, err := p.GetUser("123456789")
+	return err
 }
