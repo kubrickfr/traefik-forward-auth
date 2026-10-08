@@ -109,7 +109,7 @@ services:
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
-      - SECRET=something-random
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
       - INSECURE_COOKIE=true # Example assumes no https, do not use in production
     labels:
       - "traefik.http.middlewares.traefik-forward-auth.forwardauth.address=http://traefik-forward-auth:4181"
@@ -122,6 +122,8 @@ services:
       - "traefik.http.routers.whoami.rule=Host(`whoami.mycompany.com`)"
       - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
 ```
+
+This example reads the signing secret from the `SECRET` environment variable (or a `.env` file next to it), and compose refuses to start the stack without it, e.g. run `SECRET=$(openssl rand -hex 16) docker compose up`.
 
 #### Advanced:
 
@@ -229,6 +231,8 @@ They are parsed in the following precedence order.
 
    For example, if the cookie domain `test.com` has been set, and a request comes in on `app1.test.com`, following authentication the auth cookie will be set for the whole `test.com` domain. As such, if another request is forwarded for authentication from `app2.test.com`, the original cookie will be sent and so the request will be allowed without further authentication.
 
+   When no cookie domain matches the host of the original request, the auth cookie is set without a `Domain` attribute, which makes it host-only: it is sent back for that exact host and not for any of its subdomains.
+
    Beware however, if using cookie domains whilst running multiple instances of traefik/traefik-forward-auth for the same domain, the cookies will clash. You can fix this by using a different `cookie-name` in each host/cluster or by using the same `cookie-secret` in both instances.
 
 - `insecure-cookie`
@@ -270,6 +274,8 @@ They are parsed in the following precedence order.
 - `secret`
 
    Used to sign cookies authentication, should be a random (e.g. `openssl rand -hex 16`)
+
+   Cookies are signed with HS256, so the secret must be at least 32 bytes long; a shorter one is rejected at startup. The suggested `openssl rand -hex 16` already produces 32 characters.
 
 - `rules`
 

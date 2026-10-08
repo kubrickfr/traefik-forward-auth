@@ -26,7 +26,7 @@ type m = map[string]any
 
 func initTestConfig() *Config {
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -327,6 +327,40 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	assert.True(cleared, "auth mode clears the in-flight CSRF cookie; this is what auth-no-redirect avoids")
 }
 
+func TestServerAuthHandlerMissingInfoField(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["default"].AuthRule = "Regexp(`email`, `^.+@example.com$`)"
+
+	// A token issued before a field was added to "info-fields" does not carry
+	// it. Positive predicates referencing it, In and Regexp, fail closed;
+	// negated ones evaluate true instead, see
+	// TestServerAuthHandlerMissingInfoFieldNegatedRule
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	c, err := MakeCookie(req, m{"name": "test"})
+	assert.NoError(err)
+
+	res, _ := doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode, "token missing a referenced field should not be authorised")
+}
+
+func TestServerAuthHandlerMissingInfoFieldNegatedRule(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["default"].AuthRule = "!In(`email`, `banned@example.com`)"
+
+	// Known and documented: a predicate reports an absent field as no match,
+	// so negating it matches, and a token that does not carry the field passes
+	// a negated rule. A deny-list written as a negated predicate only holds for
+	// tokens that carry the field it names.
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	c, err := MakeCookie(req, m{"name": "test"})
+	assert.NoError(err)
+
+	res, _ := doHttpRequest(req, c)
+	assert.Equal(200, res.StatusCode, "negated rule over a missing field evaluates true")
+}
+
 func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
@@ -420,6 +454,42 @@ func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
 
 	res, _ := doHttpRequest(req, nil)
 	assert.Equal(307, res.StatusCode, "invalid ip should not be allowed")
+}
+
+func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Once the purge threshold is passed, only cookies named like our own CSRF
+	// cookies should be cleared, not unrelated cookies that happen to contain
+	// the configured name, nor ones that merely share its prefix
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	stale := make([]*http.Cookie, maxCSRFCookies+1)
+	for i := range stale {
+		nonce := fmt.Sprintf("%06d%026d", i, 0)
+		stale[i] = &http.Cookie{Name: buildCSRFCookieName(nonce), Value: "stale"}
+		req.AddCookie(stale[i])
+	}
+	foreign := []*http.Cookie{
+		{Name: "third_party" + config.CSRFCookieName, Value: "keep"},
+		{Name: config.CSRFCookieName + "_session", Value: "keep"},
+	}
+	for _, c := range foreign {
+		req.AddCookie(c)
+	}
+
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+
+	cleared, _ := splitCSRFCookies(res)
+	clearedNames := lo.Map(cleared, func(c *http.Cookie, _ int) string { return c.Name })
+	for _, c := range stale {
+		assert.Contains(clearedNames, c.Name, "stale csrf cookie should be cleared")
+	}
+	touched := lo.Map(res.Cookies(), func(c *http.Cookie, _ int) string { return c.Name })
+	for _, c := range foreign {
+		assert.NotContains(touched, c.Name, "unrelated cookie should not be touched")
+	}
 }
 
 func TestServerAuthCallback(t *testing.T) {
@@ -569,6 +639,47 @@ func TestServerLogout(t *testing.T) {
 	assert.Equal("example.com", fwd.Host, "valid request should be redirected to return url")
 	assert.Equal("/path", fwd.Path, "valid request should be redirected to return url")
 
+}
+
+func TestServerLogoutClearsLegacyCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["logout"] = &Rule{
+		Action:    "logout",
+		RouteRule: "Path(`/_oauth/logout`)",
+		Priority:  1,
+		AuthRule:  "True()",
+	}
+
+	clearedAuthCookies := func(res *http.Response) []string {
+		var domains []string
+		for _, c := range res.Cookies() {
+			if c.Name != config.CookieName {
+				continue
+			}
+			assert.Equal("", c.Value, "auth cookie should be cleared")
+			assert.True(c.Expires.Before(time.Now()), "auth cookie should have expired")
+			domains = append(domains, c.Domain)
+		}
+		return domains
+	}
+
+	// Overlay mode, no cookie domain matches: the host-only cookie is cleared,
+	// and so is the one older versions scoped to the request host
+	req := newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	assert.ElementsMatch([]string{"", "app.example.com"}, clearedAuthCookies(res),
+		"logout should clear both the host-only and the legacy domain cookie")
+
+	// A matching cookie domain: only the domain-scoped cookie, which is what
+	// was always issued in that case
+	config.CookieDomains = []CookieDomain{"example.com"}
+	req = newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
+	res, _ = doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	assert.Equal([]string{"example.com"}, clearedAuthCookies(res),
+		"logout should only clear the cookie domain's cookie when one matches")
 }
 
 func TestServerDefaultAction(t *testing.T) {

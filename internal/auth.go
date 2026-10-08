@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -68,9 +69,9 @@ func ValidateRedirect(r *http.Request, redirect string) (*url.URL, error) {
 
 	// If we're using an auth domain?
 	if use, base, _ := useAuthDomain(r); use {
-		// If we are using an auth domain, they redirect must share a common
-		// suffix with the requested redirect
-		if !strings.HasSuffix(redirectURL.Host, base) {
+		// If we are using an auth domain, the redirect must be the cookie domain
+		// itself or one of its subdomains, on any port
+		if !CookieDomainMatch(base, redirectURL.Hostname()) {
 			return nil, errors.New("redirect host does not match any expected hosts (should match cookie domain when using auth host)")
 		}
 	} else {
@@ -145,6 +146,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  expires,
 	}, nil
 }
@@ -158,17 +160,38 @@ func ClearCookie(r *http.Request) *http.Cookie {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
+}
+
+// clearLegacyCookie clears the auth cookie that was issued before cookies
+// became host-only when no cookie domain matches, or returns nil if a cookie
+// domain matches.
+//
+// Such cookies were scoped with Domain set to the request host. Browsers keep
+// a domain cookie apart from a host-only one of the same name, so ClearCookie
+// alone leaves the old cookie valid until its lifetime runs out. This only
+// ever deletes, and exists only for the transition from those domain-scoped
+// cookies; when a cookie domain matches, the cookie set has not changed.
+func clearLegacyCookie(r *http.Request) *http.Cookie {
+	if cookieDomain(r.Host) != "" {
+		return nil
+	}
+	c := ClearCookie(r)
+	c.Domain = stripPort(r.Host)
+	return c
 }
 
 func buildCSRFCookieName(nonce string) string {
 	return config.CSRFCookieName + "_" + nonce[:6]
 }
 
-// isCSRFCookie reports whether a cookie name is one built by buildCSRFCookieName
+// isCSRFCookie reports whether the given cookie name is one that
+// buildCSRFCookieName could have produced
 func isCSRFCookie(name string) bool {
-	return strings.HasPrefix(name, config.CSRFCookieName+"_")
+	prefix := config.CSRFCookieName + "_"
+	return strings.HasPrefix(name, prefix) && len(name) == len(prefix)+6
 }
 
 // MakeCSRFCookie makes a csrf cookie (used during login only)
@@ -176,6 +199,10 @@ func isCSRFCookie(name string) bool {
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
 // That's because some CSRF cookies may belong to auth flows that don't complete
 // and thus may not get cleared by ClearCookie.
+//
+// Note also, SameSite has to stay "lax": the provider sends the user back to
+// the callback path with a top level cross-site GET, and the cookie has to be
+// sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
 		Name:     buildCSRFCookieName(nonce),
@@ -184,6 +211,7 @@ func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * 1),
 	}
 }
@@ -197,6 +225,7 @@ func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
 }
@@ -254,23 +283,41 @@ func Nonce() (error, string) {
 }
 
 // Cookie domain
+//
+// Returns an empty string when no configured cookie domain matches, so that
+// the cookie is left host-only. Setting Domain to the bare request host
+// instead would turn it into a domain cookie, sent to every subdomain of the
+// requested host as well.
 func cookieDomain(requestHost string) string {
-	_, domain := config.matchCookieDomains(requestHost)
+	match, domain := config.matchCookieDomains(requestHost)
+	if !match {
+		return ""
+	}
 	return domain
 }
 
-// Cookie domain
+// CSRF cookie domain
+//
+// In auth host mode the login starts on the requested host and completes on
+// the auth host, so the CSRF cookie is scoped to the cookie domain they share.
+// Otherwise the whole flow stays on the requested host, and an empty string
+// leaves the cookie host-only, for the same reason as in cookieDomain.
 func csrfCookieDomain(r *http.Request) string {
-	var host string
 	if use, domain, _ := useAuthDomain(r); use {
-		host = domain
-	} else {
-		host = r.Host
+		return domain
 	}
+	return ""
+}
 
-	// Remove port
-	p := strings.Split(host, ":")
-	return p[0]
+// stripPort returns host without its port, coping with IPv6 literals
+func stripPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // Return matching cookie domain if exists

@@ -16,6 +16,11 @@ import (
 
 var config *Config
 
+// minSecretLength is the shortest "secret" that is accepted.
+// Auth cookies are signed with HS256, for which RFC 7518 section 3.2 requires
+// a key of at least the size of the hash output, that is 256 bits.
+const minSecretLength = 32
+
 // Config holds the runtime application config
 type Config struct {
 	// LogLevel defines logrus log level.
@@ -145,6 +150,11 @@ func (c *Config) setup() error {
 	// Check for showstopper errors
 	if len(c.Secret) == 0 {
 		return errors.New("\"secret\" option must be set")
+	}
+
+	// Refuse a secret too weak for the signature it backs
+	if len(c.Secret) < minSecretLength {
+		return fmt.Errorf("\"secret\" must be at least %d bytes, got %d", minSecretLength, len(c.Secret))
 	}
 
 	// Field transformations

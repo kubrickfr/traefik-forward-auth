@@ -28,6 +28,35 @@ func initConfigs(args []string) (*tfa.Config, *logrus.Logger) {
 	return cfg, log
 }
 
+// newHTTPServer builds the http server used in serve mode.
+//
+// Timeouts are deliberately tight: this endpoint is called by a local proxy
+// for every request it forwards, it never reads a body and never writes one
+// beyond a redirect, and the only slow thing a handler does is the auth
+// callback's two provider calls. The OIDC provider caps those at 5 seconds
+// each, and the write timeout has to outlast that. The Google and
+// generic-oauth clients do not bound them yet, and the write timeout cannot
+// do it for them: once it expires the response fails, but the handler keeps
+// waiting on the provider. Without these timeouts a single stalled client
+// holds a goroutine and its connection forever, which is a free denial of
+// service against the gateway that fronts every protected service.
+func newHTTPServer(cfg *tfa.Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+// listenAndServe serves until the server stops, and exits non-zero if it
+// stopped because of an error
+func listenAndServe(log *logrus.Logger, server *http.Server) {
+	log.Fatal(server.ListenAndServe())
+}
+
 // serve mode
 func serve() {
 	cfg, log := initConfigs(os.Args[1:])
@@ -35,13 +64,14 @@ func serve() {
 	// Build server
 	server := tfa.NewServer()
 
-	// Attach router to default server
-	http.HandleFunc("/", server.RootHandler)
+	// Attach router
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", server.RootHandler)
 
 	// Start
 	log.WithField("config", cfg.Redacted()).Debug("Starting with config")
 	log.Infof("Listening on :%d", cfg.Port)
-	log.Info(http.ListenAndServe(fmt.Sprintf(":%d", cfg.Port), nil))
+	listenAndServe(log, newHTTPServer(cfg, mux))
 }
 
 // sign mode
