@@ -208,9 +208,9 @@ Please see the [Provider Setup](https://github.com/thomseddon/traefik-forward-au
 
 ##### PKCE and nonce
 
-All three providers send a PKCE challenge (RFC 7636, `S256`) with each login and redeem the code with its verifier, so a code issued for any other login is worthless here. The verifier is not stored: it is derived for each login using `secret`. RFC 6749 has servers ignore parameters they do not know, but some misbehave on these; for such a provider, set `providers.<name>.pkce: false`, e.g. `providers.generic-oauth.pkce: false` or `PROVIDERS_GENERIC_OAUTH_PKCE=false`.
+All three providers send a PKCE challenge (RFC 7636, `S256`) with each login and redeem the code with its verifier, so that a provider enforcing PKCE redeems a code only for the login it was issued to. The verifier is not stored: it is derived for each login from its CSRF cookie, keyed by `secret`. A provider without PKCE support ignores the parameters, as RFC 6749 has it do with any it does not know, but then does not bind the code either. For a provider that misbehaves on them instead, set `providers.<name>.pkce: false`, e.g. `providers.generic-oauth.pkce: false` or `PROVIDERS_GENERIC_OAUTH_PKCE=false`.
 
-The OIDC provider also always sends a `nonce`, derived the same way, and requires it back in the ID token. This cannot be turned off: a provider that drops the nonce from its ID tokens cannot be used with the `oidc` provider.
+The OIDC provider also always sends a `nonce`, derived the same way, and requires it back in the ID token. This cannot be turned off, and does not depend on `pkce`: a provider that drops the nonce from its ID tokens fails every login with a `401`, logging "ID token does not belong to the login flow", and cannot be used with the `oidc` provider.
 
 ##### Restricting users by email
 
@@ -450,9 +450,12 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
    <a id="path-rules-and-backend-normalisation"></a>**Path rules and backend normalisation.** Traefik only cleans up the literal `/../` form of a path, while backends decode and normalise paths in many more ways, so a path that a backend reads differently could match an `allow` rule here and reach something an `auth` rule protects there. Before any rule runs, the service therefore answers `400` to:
 
    - any path with a `.` or `..` segment, in any encoding (`%2e%2e`, `%252e.`, `..;` and so on);
-   - any path that a backend might read under a different rule than the one it selects here: through encoded separators (`%2F`, `%5C`), `;` path parameters, merged slashes, truncation at a decoded `?`, `#` or NUL, double encoding, or ASCII case.
+   - any path that a backend might read under a different rule than the one it selects here: through encoded separators (`%2F`, `%5C`), `;` path parameters, merged slashes, truncation at a decoded `?`, `#` or NUL, double encoding, or ASCII case;
+   - any forwarded URI longer than 8 KiB, and any path that would take too many readings to check: one still encoded after five decodings, or with more than 16 readings, where real paths have one to four.
 
-   Two false positives are deliberate: `//public/x` is refused even with an `allow` rule on ``PathPrefix(`/public`)``, as merging its slashes moves it under that rule, and `/img/a%3Fb.png` is refused even with an `allow` rule on a `.png` suffix, as a backend could read it as `/img/a`. Out of scope are overlong UTF-8, Unicode normalisation and case folding beyond ASCII, and the trailing-whitespace trimming of Windows-style backends.
+   Requests whose headers add up to more than about 64 KiB, cookies included, are answered `431` before any of this, and traefik hands that back to the client.
+
+   Some refusals are deliberate false positives, as the service cannot tell which readings a given backend uses: `//public/x` even with an `allow` rule on ``PathPrefix(`/public`)``, as merging its slashes moves it under that rule; `/login;jsessionid=ABC` even with an `allow` rule on ``Path(`/login`)``, as cutting its parameter gives `/login` (Java applications behind an `allow` rule should track sessions with cookies only); and `/img/a%3Fb.png` or `/img/C%23.png` even with an `allow` rule on a `.png` suffix, as a backend could read them as `/img/a` and `/img/C`. Out of scope are overlong UTF-8, Unicode normalisation and case folding beyond ASCII, and the trailing-whitespace trimming of Windows-style backends.
 
    Because the lowercase reading of the path is one of those checked, for the sake of case-insensitive backends such as ASP.NET Core and IIS, a `Path` or `PathPrefix` rule written with capitals refuses its own requests: with an `allow` rule on ``PathPrefix(`/Account/Login`)``, a request for `/Account/Login` gets a `400`, as its lowercase reading `/account/login` falls to another rule, which the service cannot tell apart from a bypass. Write such rules case-insensitively instead, e.g. ``PathRegexp(`(?i)^/account/login`)``, which works on case-sensitive and case-insensitive backends alike.
 
