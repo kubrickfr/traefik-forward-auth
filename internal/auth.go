@@ -2,6 +2,8 @@ package tfa
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -254,20 +256,20 @@ func clearLegacyCookie(r *http.Request) []*http.Cookie {
 	return cookies
 }
 
-// csrfNonceLen is the number of characters of the nonce that a CSRF cookie
-// name ends with
+// csrfNonceLen is the number of characters of the state token, see
+// stateToken, that a CSRF cookie name ends with
 const csrfNonceLen = 6
 
 // csrfCookiePrefix returns the part of the names of the CSRF cookies for the
-// request that comes before the nonce
+// request that comes before the state token
 func csrfCookiePrefix(r *http.Request) string {
 	return hostPrefixed(config.CSRFCookieName, csrfCookieDomain(r)) + "_"
 }
 
 // csrfCookieName returns the name of the CSRF cookie for the request of the
-// login flow with the given nonce, or state, which starts with the nonce
-func csrfCookieName(r *http.Request, nonce string) string {
-	return csrfCookiePrefix(r) + nonce[:csrfNonceLen]
+// login flow with the given state token, or state, which starts with it
+func csrfCookieName(r *http.Request, token string) string {
+	return csrfCookiePrefix(r) + token[:csrfNonceLen]
 }
 
 // isCSRFCookie reports whether the given cookie name is one that
@@ -280,6 +282,10 @@ func isCSRFCookie(r *http.Request, name string) bool {
 
 // MakeCSRFCookie makes a csrf cookie (used during login only)
 //
+// The cookie holds the nonce of the login flow, and is named after its state
+// token, which the state starts with, so that the callback can find it, see
+// stateToken.
+//
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
 // That's because some CSRF cookies may belong to auth flows that don't complete
 // and thus may not get cleared by ClearCookie.
@@ -289,7 +295,7 @@ func isCSRFCookie(r *http.Request, name string) bool {
 // sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
-		Name:     csrfCookieName(r, nonce),
+		Name:     csrfCookieName(r, stateToken(nonce)),
 		Value:    nonce,
 		Path:     "/",
 		Domain:   csrfCookieDomain(r),
@@ -320,14 +326,15 @@ func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 	return r.Cookie(csrfCookieName(r, state))
 }
 
-// ValidateCSRFCookie validates the csrf cookie against state
+// ValidateCSRFCookie validates the csrf cookie against state: the state must
+// start with the state token of the nonce the cookie holds
 func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider string, redirect string, err error) {
 	if len(c.Value) != 32 {
 		return false, "", "", errors.New("invalid CSRF cookie value")
 	}
 
 	// Check nonce match
-	if c.Value != state[:32] {
+	if stateToken(c.Value) != state[:32] {
 		return false, "", "", errors.New("CSRF cookie does not match state")
 	}
 
@@ -342,9 +349,27 @@ func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider stri
 	return true, params[:split], params[split+1:], nil
 }
 
-// MakeState generates a state value
+// MakeState generates the state value of the login flow with the given nonce.
+// It starts with the state token of the nonce, not the nonce itself, see
+// stateToken.
 func MakeState(returnUrl string, p provider.Provider, nonce string) string {
-	return fmt.Sprintf("%s:%s:%s", nonce, p.Name(), returnUrl)
+	return fmt.Sprintf("%s:%s:%s", stateToken(nonce), p.Name(), returnUrl)
+}
+
+// stateToken returns the token that stands for the given nonce in the state
+// of its login flow, and in the name of its CSRF cookie: the first 32
+// characters of the hex encoded SHA-256 of the nonce.
+//
+// The state travels in URLs, to the provider and back, and so ends up in
+// browser histories, Referer headers, and the logs of the provider, of every
+// proxy on the way and of this gateway, whereas the nonce is meant to be known
+// only to the browser that started the flow, which holds it in the CSRF
+// cookie. The state therefore carries this token, from which the nonce cannot
+// be recovered, and the callback checks the cookie against the state by
+// hashing the nonce the cookie holds.
+func stateToken(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 // ValidateState checks whether the state is of right length.

@@ -102,6 +102,11 @@ func TestServerAuthHandlerInvalid(t *testing.T) {
 	assert.Equal("google", parts[1])
 	assert.Equal("http://example.com/foo", parts[2])
 
+	// The state stands for the nonce in the csrf cookie, without carrying it
+	csrf := csrfCookieFrom(t, req, res)
+	assert.NotContains(state[0], csrf.Value, "the state should not carry the nonce")
+	assert.True(strings.HasPrefix(state[0], stateToken(csrf.Value)+":"), "the state should start with the state token of the nonce")
+
 	// Should warn as using http without insecure cookie
 	logs := hook.AllEntries()
 	assert.Len(logs, 1)
@@ -658,19 +663,27 @@ func TestServerAuthCallback(t *testing.T) {
 
 	// Should catch invalid csrf cookie
 	nonce := "12345678901234567890123456789012"
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":http://example.com")
+	state := MakeState("http://example.com", &config.Providers.Google, nonce)
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+url.QueryEscape(state))
 	c := MakeCSRFCookie(req, "nononononononononononononononono")
+	c.Name = csrfCookieName(req, state)
 	res, _ = doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "auth callback with invalid cookie shouldn't be authorised")
 
+	// Should catch a csrf cookie that holds the start of the state, rather
+	// than the nonce it was made from
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+url.QueryEscape(state))
+	res, _ = doHttpRequest(req, &http.Cookie{Name: csrfCookieName(req, state), Value: state[:32]})
+	assert.Equal(401, res.StatusCode, "auth callback with a csrf cookie copied from the state shouldn't be authorised")
+
 	// Should catch invalid provider cookie
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":invalid:http://example.com")
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+stateToken(nonce)+":invalid:http://example.com")
 	c = MakeCSRFCookie(req, nonce)
 	res, _ = doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "auth callback with invalid provider shouldn't be authorised")
 
 	// Should redirect valid request
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+url.QueryEscape(state))
 	c = MakeCSRFCookie(req, nonce)
 	res, _ = doHttpRequest(req, c)
 	require.Equal(303, res.StatusCode, "valid auth callback should be allowed")
@@ -725,8 +738,9 @@ func TestServerAuthCallbackRejectsUnprefixedCSRFCookie(t *testing.T) {
 	// Where the csrf cookie is host-only, only the __Host- prefixed name, which
 	// it cannot set, is accepted.
 	nonce := "12345678901234567890123456789012"
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
-	planted := &http.Cookie{Name: config.CSRFCookieName + "_" + nonce[:6], Value: nonce}
+	state := MakeState("http://example.com", &config.Providers.Google, nonce)
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state="+url.QueryEscape(state))
+	planted := &http.Cookie{Name: config.CSRFCookieName + "_" + stateToken(nonce)[:6], Value: nonce}
 	res, _ := doHttpRequest(req, planted)
 	assert.Equal(401, res.StatusCode, "auth callback with a plain-named csrf cookie shouldn't be authorised")
 	for _, c := range res.Cookies() {
@@ -734,8 +748,8 @@ func TestServerAuthCallbackRejectsUnprefixedCSRFCookie(t *testing.T) {
 	}
 
 	// The same cookie under the prefixed name completes the login
-	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
-	res, _ = doHttpRequest(req, &http.Cookie{Name: csrfCookieName(req, nonce), Value: nonce})
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+url.QueryEscape(state))
+	res, _ = doHttpRequest(req, &http.Cookie{Name: csrfCookieName(req, stateToken(nonce)), Value: nonce})
 	assert.True(res.StatusCode >= 300 && res.StatusCode < 400,
 		"auth callback with the prefixed csrf cookie should be allowed, got %d", res.StatusCode)
 }
@@ -836,8 +850,7 @@ func TestServerAuthCallbackExchangeFailure(t *testing.T) {
 	}
 
 	// Should handle failed code exchange
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
-	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	req, c := newCallbackRequest("http://example.com/_oauth", "12345678901234567890123456789012", "http://example.com")
 	res, _ := doHttpRequest(req, c)
 	assert.Equal(503, res.StatusCode, "auth callback should handle failed code exchange")
 }
@@ -863,8 +876,7 @@ func TestServerAuthCallbackUserFailure(t *testing.T) {
 	}
 
 	// Should handle failed user request
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
-	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	req, c := newCallbackRequest("http://example.com/_oauth", "12345678901234567890123456789012", "http://example.com")
 	res, _ := doHttpRequest(req, c)
 	assert.Equal(503, res.StatusCode, "auth callback should handle failed user request")
 }
@@ -899,8 +911,7 @@ func TestServerAuthCallbackCookieFailure(t *testing.T) {
 	}
 
 	// Should stop at the error, without setting a cookie or redirecting
-	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
-	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	req, c := newCallbackRequest("http://example.com/_oauth", "12345678901234567890123456789012", "http://example.com")
 	res, body := doHttpRequest(req, c)
 	assert.Equal(500, res.StatusCode, "auth callback should handle failure to make the cookie")
 	assert.Equal("Internal server error\n", body)
@@ -1355,6 +1366,24 @@ func splitCSRFCookies(r *http.Request, res *http.Response) (cleared, set []*http
 		}
 	}
 	return
+}
+
+// csrfCookieFrom returns the csrf cookie that res, the response to r, sets,
+// failing the test unless it sets exactly one
+func csrfCookieFrom(t *testing.T, r *http.Request, res *http.Response) *http.Cookie {
+	t.Helper()
+	_, set := splitCSRFCookies(r, res)
+	require.Len(t, set, 1, "the response should set one csrf cookie")
+	return set[0]
+}
+
+// newCallbackRequest returns a request to the callback at target, carrying the
+// state of a Google login flow with the given nonce that returns to returnURL,
+// and the csrf cookie that the redirect to the provider set for that flow
+func newCallbackRequest(target, nonce, returnURL string) (*http.Request, *http.Cookie) {
+	state := MakeState(returnURL, &config.Providers.Google, nonce)
+	req := newHTTPRequest("GET", target+"?state="+url.QueryEscape(state))
+	return req, MakeCSRFCookie(req, nonce)
 }
 
 func newHTTPRequest(method, target string) *http.Request {
