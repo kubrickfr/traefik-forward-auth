@@ -92,20 +92,43 @@ type pathView struct {
 // leaves the other forms alone, and the gateway does not rely on it for the
 // literal form either.
 //
+// Runs of slashes are a third way in: "/api%2F/admin/x" and "/api;/admin/x"
+// come to "/api//admin/x", still under PathPrefix(`/api`) only, but Tomcat,
+// set to decode encoded slashes, and Spring merge the slashes and serve
+// /api/admin/x. A negated rule such as !PathPrefix(`/admin`) is open to the
+// same, with "/%2Fadmin/x".
+//
 // Encoded slashes and path parameters are not rejected outright: some
 // applications carry an encoded slash on purpose inside a single segment, like
 // GitLab with "/api/v4/projects/group%2Fname", and matrix parameters are
 // legitimate too, and both are harmless as long as every reading of the path
 // selects the same rule.
 //
-// The readings start from the path as forwarded, and apply, in any order,
-// decoding, which turns every valid %XX escape into its byte and leaves any
-// other "%" as it is, as lenient decoders do, and cutting path parameters, on
-// the escaped form as Tomcat does and on each decoded form too. Each reading
-// has been decoded at least once, the first time being the decoding the
-// parser did, and at most 1+maxExtraDecodes times. A strict decoder such as
-// url.PathUnescape would stop at the first malformed escape, which would let
-// a stray "%25zz" keep a deeper %252F from ever being decoded.
+// A decoded "?", "#" or NUL raises the same problem, as some backends take it
+// for the end of the path, having parsed the decoded path again or handed it
+// on as a C string: with an allow rule on PathRegexp(`\.png$`) over a default
+// auth rule, "/admin/secret%3F.png" is allowed, and they serve /admin/secret.
+// A path such as "/img/a%3Fb.png" is refused for the same reason, although
+// both of its rules would allow it, as the truncated "/img/a" selects the
+// default rule: that is on purpose, since an escaped "?" in a path is rare,
+// and which rule /img/a deserves is not for the gateway to guess.
+//
+// The readings start from the path as forwarded, and apply, in any order:
+//   - decoding, which turns every valid %XX escape into its byte and leaves
+//     any other "%" as it is, as lenient decoders do, and reads "\" as "/"
+//     as some backends do. A strict decoder such as url.PathUnescape would
+//     stop at the first malformed escape, which would let a stray "%25zz"
+//     keep a deeper %252F from ever being decoded;
+//   - cutting path parameters, on the escaped form as Tomcat does and on each
+//     decoded form too;
+//   - merging slashes, on every form likewise;
+//   - truncating at the first "?", "#" or NUL, on decoded forms, which also
+//     hold any that the path as forwarded carries literally.
+//
+// Each reading has been decoded at least once, the first time being the
+// decoding the parser did, and at most 1+maxExtraDecodes times, and none is
+// listed twice. Each is a reading in its own right: merging slashes, say,
+// adds "/a/b" to the readings of "/a//b" rather than replacing it.
 func backendPathViews(r *http.Request) ([]pathView, bool) {
 	forwarded := r.URL.RawPath
 	if forwarded == "" {
@@ -117,16 +140,26 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 	listed := make(map[string]bool)
 	level := []reading{{path: forwarded}}
 	for decodes := 0; len(level) > 0; decodes++ {
-		// Add the level's readings with path parameters cut, which needs
-		// doing once, as cutting them again changes nothing
+		// Add the level's readings with path parameters cut, slashes merged
+		// and, once decoded, truncated, until none of that gives anything
+		// new: the order matters, as "/a;x?y/b" cuts to "/a/b" but
+		// truncates to "/a;x"
 		inLevel := make(map[string]bool, 2*len(level))
 		for _, rd := range level {
 			inLevel[rd.path] = true
 		}
-		for _, rd := range level {
-			if cut := cutPathParams(rd.path); !inLevel[cut] && !listed[cut] {
+		addCut := func(rd reading, cut, step string) {
+			if !inLevel[cut] && !listed[cut] {
 				inLevel[cut] = true
-				level = append(level, reading{cut, joinSteps(rd.steps, "cut-params")})
+				level = append(level, reading{cut, joinSteps(rd.steps, step)})
+			}
+		}
+		for i := 0; i < len(level); i++ {
+			rd := level[i]
+			addCut(rd, cutPathParams(rd.path), "cut-params")
+			addCut(rd, mergeSlashes(rd.path), "merge-slashes")
+			if decodes > 0 {
+				addCut(rd, truncatePath(rd.path), "truncate")
 			}
 		}
 
@@ -143,7 +176,9 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 		var next []reading
 		inNext := make(map[string]bool, len(level))
 		for _, rd := range level {
-			decoded := decodePercent(rd.path)
+			// Read "\" as "/" right away, as routingView does, so that no
+			// two readings differ by that alone
+			decoded := strings.ReplaceAll(decodePercent(rd.path), `\`, "/")
 			if decodes == 1+maxExtraDecodes {
 				if decoded != rd.path {
 					return nil, false
@@ -202,6 +237,33 @@ func cutPathParams(path string) string {
 		segs[i] = cutParams(seg)
 	}
 	return strings.Join(segs, "/")
+}
+
+// mergeSlashes collapses each run of "/" in path into a single one, treating
+// "\" as "/", as Tomcat and Spring do. A trailing slash stays.
+func mergeSlashes(path string) string {
+	path = strings.ReplaceAll(path, `\`, "/")
+	if !strings.Contains(path, "//") {
+		return path
+	}
+
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); i++ {
+		if path[i] == '/' && i > 0 && path[i-1] == '/' {
+			continue
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
+}
+
+// truncatePath cuts path at its first "?", "#" or NUL.
+func truncatePath(path string) string {
+	if i := strings.IndexAny(path, "?#\x00"); i >= 0 {
+		return path[:i]
+	}
+	return path
 }
 
 // hasDotSegment reports whether path, one of the readings backendPathViews
