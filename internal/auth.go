@@ -329,10 +329,17 @@ func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 }
 
 // ValidateCSRFCookie validates the csrf cookie against state: the state must
-// start with the state token of the nonce the cookie holds
+// start with the state token of the nonce the cookie holds, followed by ":",
+// as MakeState makes it
 func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider string, redirect string, err error) {
 	if len(c.Value) != 32 {
 		return false, "", "", errors.New("invalid CSRF cookie value")
+	}
+
+	// Check the separator after the state token, which also bounds the slicing
+	// below for a state ValidateState did not check
+	if len(state) <= 32 || state[32] != ':' {
+		return false, "", "", errors.New(`invalid CSRF state format: expected ":" after the state token`)
 	}
 
 	// Check nonce match

@@ -674,6 +674,23 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 		assert.Equal("invalid CSRF cookie value", err.Error())
 	}
 
+	// Should require the separator right after the state token, rather than
+	// skip whatever character is there
+	c.Value = nonce
+	for _, state := range []string{
+		stateToken(nonce) + "Xp99:url123",
+		stateToken(nonce) + "p99:url123",
+		stateToken(nonce),
+		stateToken(nonce)[:31],
+		"",
+	} {
+		valid, _, _, err = ValidateCSRFCookie(c, state)
+		assert.False(valid, "state: %q", state)
+		if assert.Error(err, "state: %q", state) {
+			assert.Equal(`invalid CSRF state format: expected ":" after the state token`, err.Error())
+		}
+	}
+
 	// Should require provider
 	state = stateToken(nonce) + ":99"
 	c.Value = nonce
