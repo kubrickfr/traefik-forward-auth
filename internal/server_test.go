@@ -333,13 +333,32 @@ func TestServerAuthHandlerMissingInfoField(t *testing.T) {
 	config.Rules["default"].AuthRule = "Regexp(`email`, `^.+@example.com$`)"
 
 	// A token issued before a field was added to "info-fields" does not carry
-	// it - the auth rule referencing it must fail closed
+	// it. Positive predicates referencing it, In and Regexp, fail closed;
+	// negated ones evaluate true instead, see
+	// TestServerAuthHandlerMissingInfoFieldNegatedRule
 	req := newHTTPRequest("GET", "http://example.com/foo")
 	c, err := MakeCookie(req, m{"name": "test"})
 	assert.NoError(err)
 
 	res, _ := doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "token missing a referenced field should not be authorised")
+}
+
+func TestServerAuthHandlerMissingInfoFieldNegatedRule(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["default"].AuthRule = "!In(`email`, `banned@example.com`)"
+
+	// Known and documented: a predicate reports an absent field as no match,
+	// so negating it matches, and a token that does not carry the field passes
+	// a negated rule. A deny-list written as a negated predicate only holds for
+	// tokens that carry the field it names.
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	c, err := MakeCookie(req, m{"name": "test"})
+	assert.NoError(err)
+
+	res, _ := doHttpRequest(req, c)
+	assert.Equal(200, res.StatusCode, "negated rule over a missing field evaluates true")
 }
 
 func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {

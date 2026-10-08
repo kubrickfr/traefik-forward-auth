@@ -109,7 +109,7 @@ services:
     environment:
       - PROVIDERS_GOOGLE_CLIENT_ID=your-client-id
       - PROVIDERS_GOOGLE_CLIENT_SECRET=your-client-secret
-      - SECRET=something-random
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 16}
       - INSECURE_COOKIE=true # Example assumes no https, do not use in production
     labels:
       - "traefik.http.middlewares.traefik-forward-auth.forwardauth.address=http://traefik-forward-auth:4181"
@@ -122,6 +122,8 @@ services:
       - "traefik.http.routers.whoami.rule=Host(`whoami.mycompany.com`)"
       - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
 ```
+
+This example reads the signing secret from the `SECRET` environment variable (or a `.env` file next to it), and compose refuses to start the stack without it, e.g. run `SECRET=$(openssl rand -hex 16) docker compose up`.
 
 #### Advanced:
 

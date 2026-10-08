@@ -22,7 +22,9 @@ func TestNewHTTPServer(t *testing.T) {
 	assert.NotZero(server.ReadTimeout, "read timeout should be bounded")
 	assert.NotZero(server.WriteTimeout, "write timeout should be bounded")
 	assert.NotZero(server.IdleTimeout, "idle timeout should be bounded")
-	// The auth callback makes two provider calls, capped at 5 seconds each
+	// The OIDC provider caps the auth callback's two provider calls at 5
+	// seconds each, and the write timeout must outlast them (the Google and
+	// generic-oauth clients do not bound theirs yet)
 	assert.Greater(server.WriteTimeout, 10*time.Second, "write timeout should outlast the provider calls")
 }
 
