@@ -84,7 +84,7 @@ func TestServerAuthHandlerInvalid(t *testing.T) {
 	// Should redirect vanilla request to login url
 	req := newHTTPRequest("GET", "http://example.com/foo")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "vanilla request should be redirected")
+	assert.Equal(303, res.StatusCode, "vanilla request should be redirected")
 
 	fwd, _ := res.Location()
 	assert.Equal("https", fwd.Scheme, "vanilla request should be redirected to google")
@@ -117,7 +117,7 @@ func TestServerAuthHandlerInvalid(t *testing.T) {
 	c.Value = fmt.Sprintf("%s.%s.bad", parts[0], parts[1])
 
 	res, _ = doHttpRequest(req, c)
-	assert.Equal(307, res.StatusCode, "invalid cookie should not accepted")
+	assert.Equal(303, res.StatusCode, "invalid cookie should not accepted")
 
 	// Should validate email
 	req = newHTTPRequest("GET", "http://example.com/foo")
@@ -127,6 +127,22 @@ func TestServerAuthHandlerInvalid(t *testing.T) {
 
 	res, _ = doHttpRequest(req, c)
 	assert.Equal(401, res.StatusCode, "invalid email should not be authorised")
+}
+
+func TestServerAuthHandlerPostSeeOther(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// An unauthenticated POST must be sent to the provider with a 303, which
+	// the browser follows with a GET, not a 307, which would have it replay the
+	// POST and its body to the authorization endpoint
+	req := newHTTPRequest("POST", "https://app.example.com/form")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode, "unauthenticated POST should be redirected with a 303")
+
+	fwd, err := res.Location()
+	require.NoError(t, err)
+	assert.Equal("accounts.google.com", fwd.Host, "unauthenticated POST should be redirected to google")
 }
 
 func TestServerAuthHandlerExpired(t *testing.T) {
@@ -141,7 +157,7 @@ func TestServerAuthHandlerExpired(t *testing.T) {
 	c, err := MakeCookie(req, "test@example.com")
 	assert.NoError(err)
 	res, _ := doHttpRequest(req, c)
-	require.Equal(t, 307, res.StatusCode, "request with expired cookie should be redirected")
+	require.Equal(t, 303, res.StatusCode, "request with expired cookie should be redirected")
 
 	// Check for CSRF cookie
 	var cookie *http.Cookie
@@ -167,7 +183,7 @@ func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
 	req := newHTTPRequest("GET", "http://example.com/foo")
 	addCSRFCookies(req, maxCSRFCookies)
 	res, _ := doHttpRequest(req, nil)
-	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
 	cleared, set := splitCSRFCookies(res)
 	assert.Len(cleared, 0, "csrf cookies should not be purged at the threshold")
@@ -179,7 +195,7 @@ func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: "unrelated", Value: "1"})
 	req.AddCookie(&http.Cookie{Name: "x" + config.CSRFCookieName + "_stale", Value: "1"})
 	res, _ = doHttpRequest(req, nil)
-	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
 	cleared, set = splitCSRFCookies(res)
 	assert.Len(cleared, maxCSRFCookies+1, "all csrf cookies should be purged past the threshold")
@@ -257,7 +273,7 @@ func TestServerAuthNoRedirectHandler(t *testing.T) {
 	// The default rule still redirects, so the two modes coexist.
 	req = newHTTPRequest("GET", "http://example.com/page")
 	res, _ = doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "routes outside the rule should still redirect")
+	assert.Equal(303, res.StatusCode, "routes outside the rule should still redirect")
 
 	// A valid cookie is accepted exactly as it is under "auth".
 	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
@@ -317,7 +333,7 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	addCSRFCookies(req, maxCSRFCookies)
 	res, _ = doHttpRequest(req, inFlight)
 
-	assert.Equal(307, res.StatusCode, "auth mode should redirect")
+	assert.Equal(303, res.StatusCode, "auth mode should redirect")
 	var cleared bool
 	for _, c := range res.Cookies() {
 		if c.Name == inFlight.Name && c.Value == "" {
@@ -399,7 +415,7 @@ func TestServerAuthHandlerMultipleCookies_allInvalid(t *testing.T) {
 	req.Header.Add("Cookie", invalidCookie2.String())
 
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request with all invalid cookies should be redirected")
+	assert.Equal(303, res.StatusCode, "request with all invalid cookies should be redirected")
 }
 
 func TestGetCookiesByName(t *testing.T) {
@@ -441,7 +457,7 @@ func TestServerAuthHandlerTrustedIP_notTrusted(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "127.0.0.1")
 
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "untrusted ip should not be allowed")
+	assert.Equal(303, res.StatusCode, "untrusted ip should not be allowed")
 }
 
 func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
@@ -453,7 +469,7 @@ func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "127.0")
 
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "invalid ip should not be allowed")
+	assert.Equal(303, res.StatusCode, "invalid ip should not be allowed")
 }
 
 func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
@@ -479,7 +495,7 @@ func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
 	}
 
 	res, _ := doHttpRequest(req, nil)
-	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
 	cleared, _ := splitCSRFCookies(res)
 	clearedNames := lo.Map(cleared, func(c *http.Cookie, _ int) string { return c.Name })
@@ -533,7 +549,7 @@ func TestServerAuthCallback(t *testing.T) {
 	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
 	c = MakeCSRFCookie(req, nonce)
 	res, _ = doHttpRequest(req, c)
-	require.Equal(307, res.StatusCode, "valid auth callback should be allowed")
+	require.Equal(303, res.StatusCode, "valid auth callback should be allowed")
 
 	fwd, _ := res.Location()
 	assert.Equal("http", fwd.Scheme, "valid request should be redirected to return url")
@@ -606,7 +622,7 @@ func TestServerLogout(t *testing.T) {
 
 	req := newHTTPRequest("GET", "http://example.com/_oauth/logout")
 	res, _ := doHttpRequest(req, nil)
-	require.Equal(307, res.StatusCode, "should return a 307")
+	require.Equal(303, res.StatusCode, "should return a 303")
 
 	// Check for cookie
 	var cookie *http.Cookie
@@ -621,7 +637,7 @@ func TestServerLogout(t *testing.T) {
 	// Test with redirect
 	req = newHTTPRequest("GET", "http://example.com/_oauth/logout?redirect=/path")
 	res, _ = doHttpRequest(req, nil)
-	require.Equal(307, res.StatusCode, "should return a 307")
+	require.Equal(303, res.StatusCode, "should return a 303")
 
 	// Check for cookie
 	cookie = nil
@@ -684,13 +700,13 @@ func TestServerLoginLogoutRedirect(t *testing.T) {
 
 	// Logout sends the user to the path on the request origin
 	res, _ := doHttpRequest(newRequest("/_oauth/logout", "/x"), nil)
-	require.Equal(t, 307, res.StatusCode, "logout should redirect")
+	require.Equal(t, 303, res.StatusCode, "logout should redirect")
 	assert.Equal("https://app.example.com/x", res.Header.Get("Location"))
 
 	// Login without a valid cookie starts a flow that returns to the path on
 	// the request origin
 	res, _ = doHttpRequest(newRequest("/_oauth/login", "/x"), nil)
-	require.Equal(t, 307, res.StatusCode, "login should redirect to the provider")
+	require.Equal(t, 303, res.StatusCode, "login should redirect to the provider")
 	fwd := lo.Must(res.Location())
 	assert.Equal("accounts.google.com", fwd.Host, "login should redirect to the provider")
 	parts := strings.SplitN(fwd.Query().Get("state"), ":", 3)
@@ -700,7 +716,7 @@ func TestServerLoginLogoutRedirect(t *testing.T) {
 	// Login with a valid cookie goes straight to the path on the request origin
 	req := newRequest("/_oauth/login", "/x")
 	res, _ = doHttpRequest(req, authCookie(req))
-	require.Equal(t, 307, res.StatusCode, "login should redirect")
+	require.Equal(t, 303, res.StatusCode, "login should redirect")
 	assert.Equal("https://app.example.com/x", res.Header.Get("Location"))
 }
 
@@ -731,7 +747,7 @@ func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 	// and so is the one older versions scoped to the request host
 	req := newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
 	res, _ := doHttpRequest(req, nil)
-	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	require.Equal(t, 303, res.StatusCode, "should return a 303")
 	assert.ElementsMatch([]string{"", "app.example.com"}, clearedAuthCookies(res),
 		"logout should clear both the host-only and the legacy domain cookie")
 
@@ -740,7 +756,7 @@ func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 	config.CookieDomains = []CookieDomain{"example.com"}
 	req = newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
 	res, _ = doHttpRequest(req, nil)
-	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	require.Equal(t, 303, res.StatusCode, "should return a 303")
 	assert.Equal([]string{"example.com"}, clearedAuthCookies(res),
 		"logout should only clear the cookie domain's cookie when one matches")
 }
@@ -751,7 +767,7 @@ func TestServerDefaultAction(t *testing.T) {
 
 	req := newHTTPRequest("GET", "http://example.com/random")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request should require auth with auth default handler")
+	assert.Equal(303, res.StatusCode, "request should require auth with auth default handler")
 
 	config.Rules["default"].Action = "allow"
 	req = newHTTPRequest("GET", "http://example.com/random")
@@ -805,7 +821,7 @@ func TestServerRouteHeaders(t *testing.T) {
 	req := newHTTPRequest("GET", "http://example.com/random")
 	req.Header.Add("X-Random", "hello")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request not matching any rule should require auth")
+	assert.Equal(303, res.StatusCode, "request not matching any rule should require auth")
 
 	// Should allow matching
 	req = newHTTPRequest("GET", "http://example.com/api")
@@ -838,7 +854,7 @@ func TestServerRouteHost(t *testing.T) {
 	// Should block any request
 	req := newHTTPRequest("GET", "https://example.com/")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request not matching any rule should require auth")
+	assert.Equal(303, res.StatusCode, "request not matching any rule should require auth")
 
 	// Should allow matching request
 	req = newHTTPRequest("GET", "https://api.example.com/")
@@ -864,7 +880,7 @@ func TestServerRouteMethod(t *testing.T) {
 	// Should block any request
 	req := newHTTPRequest("GET", "https://example.com/")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request not matching any rule should require auth")
+	assert.Equal(303, res.StatusCode, "request not matching any rule should require auth")
 
 	// Should allow matching request
 	req = newHTTPRequest("PUT", "https://example.com/")
@@ -890,7 +906,7 @@ func TestServerRoutePath(t *testing.T) {
 	// Should block any request
 	req := newHTTPRequest("GET", "http://example.com/random")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request not matching any rule should require auth")
+	assert.Equal(303, res.StatusCode, "request not matching any rule should require auth")
 
 	// Should allow /api request
 	req = newHTTPRequest("GET", "http://example.com/api")
@@ -920,7 +936,7 @@ func TestServerRouteQuery(t *testing.T) {
 	// Should block any request
 	req := newHTTPRequest("GET", "https://example.com/?q=no")
 	res, _ := doHttpRequest(req, nil)
-	assert.Equal(307, res.StatusCode, "request not matching any rule should require auth")
+	assert.Equal(303, res.StatusCode, "request not matching any rule should require auth")
 
 	// Should allow matching request
 	req = newHTTPRequest("GET", "https://api.example.com/?q=test123")
