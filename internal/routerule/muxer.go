@@ -83,23 +83,52 @@ func (m *Muxer) AddRoute(rule string, priority int, handler http.Handler) error 
 // ServeHTTP forwards the request to the handler of the highest-priority
 // matching route, or to the default handler if none match.
 func (m *Muxer) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	req, err := withRoutingPath(req)
+	req, i, err := m.match(req)
 	if err != nil {
 		logf("unable to add routing path to request context: %v", err)
 		rw.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	if i < 0 {
+		m.defaultHandler.ServeHTTP(rw, req)
+		return
+	}
+
+	m.routes[i].handler.ServeHTTP(rw, req)
+}
+
+// Match reports which route ServeHTTP would hand req to, without serving it:
+// the index of that route among the muxer's routes, ordered by descending
+// priority, and true, or -1 and false when no route matches. The index stays
+// valid until the next AddRoute. A request that cannot be prepared for routing,
+// which ServeHTTP answers with a 400, matches no route. req is not modified.
+func (m *Muxer) Match(req *http.Request) (int, bool) {
+	_, i, err := m.match(req)
+	if err != nil || i < 0 {
+		return -1, false
+	}
+	return i, true
+}
+
+// match prepares req for routing and returns the prepared request with the
+// index of the first route that matches it, or -1 if none does. It is the
+// only place routes are matched, so Match and ServeHTTP cannot disagree.
+func (m *Muxer) match(req *http.Request) (*http.Request, int, error) {
+	req, err := withRoutingPath(req)
+	if err != nil {
+		return nil, -1, err
+	}
+
 	req = withCanonizedHost(req)
 
-	for _, route := range m.routes {
+	for i, route := range m.routes {
 		if route.matchers.match(req) {
-			route.handler.ServeHTTP(rw, req)
-			return
+			return req, i, nil
 		}
 	}
 
-	m.defaultHandler.ServeHTTP(rw, req)
+	return req, -1, nil
 }
 
 type contextKey string

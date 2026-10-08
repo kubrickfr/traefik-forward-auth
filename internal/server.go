@@ -3,10 +3,12 @@ package tfa
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
@@ -55,6 +57,387 @@ func (s *Server) buildRoutes() {
 	}
 }
 
+// maxExtraDecodes is how many times backendPathViews decodes a path beyond the
+// decoding url.ParseRequestURI does. A backend behind more than one decoding
+// proxy may decode a path more than once, but nothing legitimate needs more
+// than five decodings, so a path that still decodes to something else after
+// that is rejected outright rather than followed further.
+const maxExtraDecodes = 4
+
+// maxForwardedURILen bounds the length of the forwarded URI, which RootHandler
+// checks before parsing it, and so of the path that backendPathViews reads in
+// several ways, which it checks as well, for a request that comes without
+// X-Forwarded-Uri. Real URIs are far shorter, and nginx and Apache refuse
+// request lines past about 8 KiB by default. Traefik itself accepts much
+// longer ones, up to the 1 MiB Go's HTTP server allows for a request's
+// headers by default, so the gateway sets its own bound.
+const maxForwardedURILen = 8 << 10
+
+// maxPathViews bounds how many readings backendPathViews lists, each of which
+// is matched against the rules. Real paths have one to four: one for a plain
+// or singly encoded path, such as "/projects/group%2Fname", two with capitals,
+// as in "/Account/Login", three with a path parameter, as in
+// "/users;jsessionid=ABC/profile", and four for "/a%252Fb;p/c", both double
+// encoded and with a parameter. A path built with ";", "/", "\" or "?" escaped
+// to several depths can multiply them into the thousands, and is rejected
+// outright instead.
+const maxPathViews = 16
+
+// pathReading is one way a backend might read the path of a forwarded request.
+type pathReading struct {
+	// steps lists what was done to the path as forwarded to get this reading,
+	// such as "cut-params,decode", for logging.
+	steps string
+	// path is the path read that way, decoded, with "\" read as "/".
+	path string
+}
+
+// forwardedPath returns the path of r as forwarded, escaped as it was.
+func forwardedPath(r *http.Request) string {
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.EscapedPath()
+}
+
+// backendPathViews returns the readings of r's path that a backend might act
+// on, and false if it has too many readings to list: if it is longer than
+// maxForwardedURILen, still decodes to something else after the bound on
+// decoding, or has more than maxPathViews readings. RootHandler
+// rejects the request unless every reading is free of dot segments and selects
+// the same rule as r itself, so that whichever way the backend reads the path,
+// the rule that decided the request is the one meant for what it serves.
+//
+// The muxer routes on the escaped path, decoding only non-reserved escapes, so
+// to it "/public/%2e%2e/admin" has no dot segment, and "/api%2Fadmin/x" never
+// reaches an "/admin" segment: with an allow rule on PathPrefix(`/api`) and an
+// auth rule on PathPrefix(`/api/admin`), the request is allowed, and a backend
+// that decodes %2F, or reads "\" (%5C) as "/", serves /api/admin/x without
+// authentication. Likewise "/api;v=1/admin/x" is under PathPrefix(`/api`)
+// only, but Tomcat and others cut each segment at its first ";" to drop path
+// parameters, and serve /api/admin/x. Traefik's sanitizer cleans a literal
+// "/../" before the request gets here, but it works on the escaped path and
+// leaves the other forms alone, and the gateway does not rely on it for the
+// literal form either.
+//
+// Runs of slashes are a third way in: "/api%2F/admin/x" and "/api;/admin/x"
+// come to "/api//admin/x", still under PathPrefix(`/api`) only, but Tomcat,
+// set to decode encoded slashes, and Spring merge the slashes and serve
+// /api/admin/x. A negated rule such as !PathPrefix(`/admin`) is open to the
+// same, with "/%2Fadmin/x".
+//
+// Encoded slashes and path parameters are not rejected outright: some
+// applications carry an encoded slash on purpose inside a single segment, like
+// GitLab with "/api/v4/projects/group%2Fname", and matrix parameters are
+// legitimate too, and both are harmless as long as every reading of the path
+// selects the same rule.
+//
+// A decoded "?", "#" or NUL raises the same problem, as some backends take it
+// for the end of the path, having parsed the decoded path again or handed it
+// on as a C string: with an allow rule on PathRegexp(`\.png$`) over a default
+// auth rule, "/admin/secret%3F.png" is allowed, and they serve /admin/secret.
+// A path such as "/img/a%3Fb.png" is refused for the same reason, although
+// both of its rules would allow it, as the truncated "/img/a" selects the
+// default rule: that is on purpose, since an escaped "?" in a path is rare,
+// and which rule /img/a deserves is not for the gateway to guess.
+//
+// Letter case is one more: ASP.NET Core, IIS, and file systems such as those
+// of Windows and, by default, macOS serve "/ADMIN/x" as /admin/x, while the
+// muxer's Path and PathPrefix are case-sensitive, so with an allow rule on
+// PathPrefix(`/`) and an auth rule on PathPrefix(`/admin`), "/ADMIN/x" is
+// allowed. The lowercase reading has a cost: a rule written with capitals,
+// such as PathPrefix(`/Account/Login`), matches "/Account/Login" while the
+// lowercase "/account/login" does not, and the request is refused unless both
+// select the same rule. A rule meant to match regardless of case says so, as
+// in PathRegexp(`(?i)^/account/login`), and is then safe on either kind of
+// backend.
+//
+// Requiring every reading to agree also refuses, on purpose, some requests
+// that are harmless on most backends, since the gateway cannot tell which
+// readings its backend uses. Besides "/img/a%3Fb.png" above, these include
+// "//public/x" under an allow rule on PathPrefix(`/public`) over the default
+// auth rule, which used to be redirected to login, as merging its slashes
+// gives the allowed "/public/x"; "/login;jsessionid=ABC" under an allow rule
+// on Path(`/login`), as cutting its parameter gives "/login"; "/img/C%23.png"
+// under PathRegexp(`\.png$`), as truncating it gives "/img/C"; and
+// "/public/..%00/admin", as truncating it gives "/public/..", which has a dot
+// segment.
+//
+// The readings start from the path as forwarded, and apply, in any order:
+//   - decoding, which turns every valid %XX escape into its byte and leaves
+//     any other "%" as it is, as lenient decoders do, and reads "\" as "/"
+//     as some backends do. A strict decoder such as url.PathUnescape would
+//     stop at the first malformed escape, which would let a stray "%25zz"
+//     keep a deeper %252F from ever being decoded;
+//   - cutting path parameters, on the escaped form as Tomcat does and on each
+//     decoded form too;
+//   - merging slashes, on every form likewise;
+//   - truncating at the first "?", "#" or NUL, on decoded forms, which also
+//     hold any that the path as forwarded carries literally;
+//   - lowercasing, on decoded forms only, so that the path as forwarded,
+//     whose %2f and %2F the muxer tells apart, keeps its case, which decoding
+//     already accounts for. strings.ToLower lowercases non-ASCII letters as
+//     well, and turns invalid UTF-8 into U+FFFD, which can only add readings;
+//     Unicode case folding beyond that, overlong UTF-8 and Unicode
+//     normalisation are out of scope.
+//
+// Each reading has been decoded at least once, the first time being the
+// decoding the parser did, and at most 1+maxExtraDecodes times, and none is
+// listed twice. Each is a reading in its own right: merging slashes, say,
+// adds "/a/b" to the readings of "/a//b" rather than replacing it.
+func backendPathViews(r *http.Request) ([]pathReading, bool) {
+	forwarded := forwardedPath(r)
+	if len(forwarded) > maxForwardedURILen {
+		return nil, false
+	}
+
+	type reading struct{ path, steps string }
+	var readings []pathReading
+	listed := make(map[string]bool)
+	level := []reading{{path: forwarded}}
+	for decodes := 0; len(level) > 0; decodes++ {
+		// Add the level's readings with path parameters cut, slashes merged
+		// and, once decoded, truncated, until none of that gives anything
+		// new: the order matters, as "/a;x?y/b" cuts to "/a/b" but
+		// truncates to "/a;x"
+		inLevel := make(map[string]bool, 2*len(level))
+		for _, rd := range level {
+			inLevel[rd.path] = true
+		}
+		addCut := func(rd reading, cut, step string) {
+			if !inLevel[cut] && !listed[cut] {
+				inLevel[cut] = true
+				level = append(level, reading{cut, joinSteps(rd.steps, step)})
+			}
+		}
+		// The level never holds more than the readings it will list, bar
+		// those of the path as forwarded, which are few
+		for i := 0; i < len(level) && len(level) <= maxPathViews; i++ {
+			rd := level[i]
+			addCut(rd, cutPathParams(rd.path), "cut-params")
+			addCut(rd, mergeSlashes(rd.path), "merge-slashes")
+			if decodes > 0 {
+				addCut(rd, truncatePath(rd.path), "truncate")
+				addCut(rd, lowercase(rd.path), "lowercase")
+			}
+		}
+		if len(level) > maxPathViews {
+			return nil, false
+		}
+
+		// The path as forwarded is still escaped, and is what r routes on
+		if decodes > 0 {
+			for _, rd := range level {
+				if !listed[rd.path] {
+					if len(readings) == maxPathViews {
+						return nil, false
+					}
+					listed[rd.path] = true
+					readings = append(readings, pathReading{rd.steps, rd.path})
+				}
+			}
+		}
+
+		var next []reading
+		inNext := make(map[string]bool, len(level))
+		for _, rd := range level {
+			// Read "\" as "/" right away, as routingView does, so that no
+			// two readings differ by that alone
+			decoded := strings.ReplaceAll(decodePercent(rd.path), `\`, "/")
+			if decodes == 1+maxExtraDecodes {
+				if decoded != rd.path {
+					return nil, false
+				}
+				continue
+			}
+			// A reading that decodes to itself, or to one already listed,
+			// has nothing more to give
+			if listed[decoded] || inNext[decoded] {
+				continue
+			}
+			inNext[decoded] = true
+			next = append(next, reading{decoded, joinSteps(rd.steps, "decode")})
+		}
+		level = next
+	}
+
+	return readings, true
+}
+
+// joinSteps appends step to the comma-separated steps.
+func joinSteps(steps, step string) string {
+	if steps == "" {
+		return step
+	}
+	return steps + "," + step
+}
+
+// decodePercent decodes every valid %XX escape in s, and leaves any other "%"
+// as it is.
+func decodePercent(s string) string {
+	i := strings.IndexByte(s, '%')
+	if i < 0 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:i])
+	for ; i < len(s); i++ {
+		if isEscape(s, i) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// isEscape reports whether s holds a valid %XX escape at i.
+func isEscape(s string, i int) bool {
+	return s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2])
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+// unhex returns the value of the hexadecimal digit c, which isHex accepts.
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	default:
+		return c - '0'
+	}
+}
+
+// cutPathParams cuts each segment of path at its first ";", treating "\" as
+// "/", as backends that drop path parameters do.
+func cutPathParams(path string) string {
+	if !strings.ContainsAny(path, `;\`) {
+		return path
+	}
+	segs := slices.Collect(pathSegments(path))
+	for i, seg := range segs {
+		segs[i] = cutParams(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+// mergeSlashes collapses each run of "/" in path into a single one, treating
+// "\" as "/", as Tomcat and Spring do. A trailing slash stays.
+func mergeSlashes(path string) string {
+	path = strings.ReplaceAll(path, `\`, "/")
+	if !strings.Contains(path, "//") {
+		return path
+	}
+
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); i++ {
+		if path[i] == '/' && i > 0 && path[i-1] == '/' {
+			continue
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
+}
+
+// truncatePath cuts path at its first "?", "#" or NUL.
+func truncatePath(path string) string {
+	if i := strings.IndexAny(path, "?#\x00"); i >= 0 {
+		return path[:i]
+	}
+	return path
+}
+
+// lowercase lowercases path with strings.ToLower, but leaves any valid %XX
+// escape it still holds as it is: decoding treats %2f and %2F alike, so
+// lowercasing them would only add readings that decode to the same paths.
+func lowercase(path string) string {
+	if !strings.Contains(path, "%") {
+		return strings.ToLower(path)
+	}
+
+	var b strings.Builder
+	b.Grow(len(path))
+	start := 0
+	for i := 0; i < len(path); i++ {
+		if !isEscape(path, i) {
+			continue
+		}
+		b.WriteString(strings.ToLower(path[start:i]))
+		b.WriteString(path[i : i+3])
+		start = i + 3
+		i += 2
+	}
+	b.WriteString(strings.ToLower(path[start:]))
+	return b.String()
+}
+
+// hasDotSegment reports whether path, one of the readings backendPathViews
+// lists, has a "." or ".." segment. "\" counts as a separator, as it does for
+// some backends, and each segment is cut at its first ";", so "..;" and
+// "..;jsessionid=1" count as "..". A ";" or "\" anywhere else is left alone,
+// so matrix parameters such as "/users;id=5/x" still route. Encoded dots and
+// separators are a matter for the decoding backendPathViews does.
+func hasDotSegment(path string) bool {
+	for seg := range pathSegments(path) {
+		if isDotSegment(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathSegments splits path into its segments, treating "\" as "/".
+func pathSegments(path string) iter.Seq[string] {
+	return strings.SplitSeq(strings.ReplaceAll(path, `\`, "/"), "/")
+}
+
+// isDotSegment reports whether seg, up to its first ";", is "." or "..".
+func isDotSegment(seg string) bool {
+	seg = cutParams(seg)
+	return seg == "." || seg == ".."
+}
+
+// cutParams cuts seg at its first ";", which Tomcat and others read as the
+// start of path parameters.
+func cutParams(seg string) string {
+	seg, _, _ = strings.Cut(seg, ";")
+	return seg
+}
+
+// subDelimUnescaper undoes the escaping url.URL.EscapedPath applies to the
+// characters below, which a path may carry literally and which the muxer
+// treats as reserved, keeping their escapes as they are.
+var subDelimUnescaper = strings.NewReplacer(
+	"%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*", "%5B", "[", "%5D", "]",
+)
+
+// routingView returns a copy of r, for matching only, that routes on path, a
+// decoded path. Its URL's Path is path with "\" replaced by "/", and its
+// RawPath the escaped form of that, with the characters subDelimUnescaper
+// lists left literal, which is what the muxer would route on had that path
+// been sent as is. Leaving RawPath empty would escape them, and a plain
+// "/wiki/Foo_(bar)" would then route differently from r. Method, host,
+// headers and query are shared with r.
+func routingView(r *http.Request, path string) *http.Request {
+	u := *r.URL
+	u.Path = strings.ReplaceAll(path, `\`, "/")
+	// With RawPath empty, EscapedPath escapes Path from scratch
+	u.RawPath = ""
+	u.RawPath = subDelimUnescaper.Replace(u.EscapedPath())
+
+	view := r.WithContext(r.Context())
+	view.URL = &u
+	return view
+}
+
 // RootHandler Overwrites the request method, host and URL with those from the
 // forwarded request so that it's correctly routed by mux
 func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +450,82 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 		r.Host = v
 	}
 	if v := r.Header.Get("X-Forwarded-Uri"); v != "" {
-		r.URL, _ = url.Parse(v)
+		if len(v) > maxForwardedURILen {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithField("uri_length", len(v)).
+				Warn("Rejecting request whose URI is too long")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		// Parse it as a request target, so that "//admin/public" is a path
+		// rather than a host followed by "/public"
+		u, err := url.ParseRequestURI(v)
+		if err != nil {
+			// A *url.Error quotes the whole input, query included, which
+			// the logger's "uri" field already carries redacted: keep the
+			// cause only
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				err = urlErr.Err
+			}
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithError(err).
+				Warn("Rejecting request with an unparseable forwarded URI")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		r.URL = u
+	}
+
+	// Before any rule can match, check every reading of the path a backend
+	// might act on: none may have a dot segment, and all must select the rule
+	// the request itself does
+	if r.URL != nil {
+		if n := len(forwardedPath(r)); n > maxForwardedURILen {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithField("path_length", n).
+				Warn("Rejecting request whose path is too long")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		readings, ok := backendPathViews(r)
+		if !ok {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithField("path", logValue(r.URL.EscapedPath())).
+				Warn("Rejecting request whose path has too many readings")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		index, _ := s.muxer.Match(r)
+		for _, reading := range readings {
+			if hasDotSegment(reading.path) {
+				s.logger(r, "Root", "none", "Rejecting request").
+					WithFields(logrus.Fields{
+						"path":         logValue(r.URL.Path),
+						"view":         reading.steps,
+						"decoded_path": logValue(reading.path),
+					}).
+					Warn("Rejecting request with a dot segment in its path")
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+
+			// Built for this one match, and let go of after it
+			if viewIndex, _ := s.muxer.Match(routingView(r, reading.path)); viewIndex != index {
+				s.logger(r, "Root", "none", "Rejecting request").
+					WithFields(logrus.Fields{
+						"path":         logValue(r.URL.EscapedPath()),
+						"view":         reading.steps,
+						"decoded_path": logValue(reading.path),
+					}).
+					Warn("Rejecting request whose decoded path matches another rule")
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+		}
 	}
 
 	// Pass to mux
@@ -582,16 +1040,71 @@ func cookieNames(r *http.Request) []string {
 	return names
 }
 
+// maxLoggedURILen bounds how much of a value taken from the request the fields
+// s.logger sets hold, the forwarded URI, method, proto, host and source IP,
+// and so do the path and decoded_path fields RootHandler adds, so that those
+// do not grow with the request's headers. Fields that other handlers add from
+// the request, such as state or received_redirect, are not bounded here. A
+// callback URI, credentials and all, is well within the bound.
+const maxLoggedURILen = 2048
+
+// truncateForLog cuts s to at most maxLoggedURILen bytes, at a rune boundary,
+// and returns what it keeps with a note of how many bytes it cut, or s itself
+// and an empty note if it did not have to cut.
+func truncateForLog(s string) (kept, note string) {
+	if len(s) <= maxLoggedURILen {
+		return s, ""
+	}
+	n := maxLoggedURILen
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n], fmt.Sprintf("...[truncated %d bytes]", len(s)-n)
+}
+
+// logValue returns s, taken from the request, fit for a log field: bounded in
+// length, and with newlines stripped.
+func logValue(s string) string {
+	kept, note := truncateForLog(s)
+	return escapeNewlines(kept) + note
+}
+
+// logValueTail is logValue for a value whose end matters most: it keeps the
+// last maxLoggedURILen bytes, at a rune boundary, and notes the cut at the
+// start. The right-most entries of X-Forwarded-For are those added by the
+// proxies in front of the gateway, the left-most are the client's to forge,
+// so keeping the start would let a client pad the header to push its address
+// out of the log.
+func logValueTail(s string) string {
+	if len(s) <= maxLoggedURILen {
+		return escapeNewlines(s)
+	}
+	n := len(s) - maxLoggedURILen
+	for n < len(s) && !utf8.RuneStart(s[n]) {
+		n++
+	}
+	return fmt.Sprintf("[truncated %d bytes]...", n) + escapeNewlines(s[n:])
+}
+
+// logURI is logValue for a URI, with its credentials redacted. Truncating
+// first bounds the work, and cannot reveal a credential: a value cut short is
+// still a value, and redacted as such. The note comes last, so that it is
+// not taken for part of a value and redacted with it.
+func logURI(uri string) string {
+	kept, note := truncateForLog(uri)
+	return redactedURI(escapeNewlines(kept)) + note
+}
+
 func (s *Server) logger(r *http.Request, handler, rule, msg string) *logrus.Entry {
 	// Create logger
 	logger := log.WithFields(logrus.Fields{
 		"handler":   handler,
 		"rule":      rule,
-		"method":    escapeNewlines(r.Header.Get("X-Forwarded-Method")),
-		"proto":     escapeNewlines(r.Header.Get("X-Forwarded-Proto")),
-		"host":      escapeNewlines(r.Header.Get("X-Forwarded-Host")),
-		"uri":       redactedURI(escapeNewlines(r.Header.Get("X-Forwarded-Uri"))),
-		"source_ip": escapeNewlines(strings.Join(r.Header.Values("X-Forwarded-For"), ", ")),
+		"method":    logValue(r.Header.Get("X-Forwarded-Method")),
+		"proto":     logValue(r.Header.Get("X-Forwarded-Proto")),
+		"host":      logValue(r.Header.Get("X-Forwarded-Host")),
+		"uri":       logURI(r.Header.Get("X-Forwarded-Uri")),
+		"source_ip": logValueTail(strings.Join(r.Header.Values("X-Forwarded-For"), ", ")),
 	})
 
 	// Log request
