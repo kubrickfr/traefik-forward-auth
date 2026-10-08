@@ -863,7 +863,7 @@ func (s *Server) LoginHandler(providerName string) http.HandlerFunc {
 		// Get user
 		userinfo := GetUserinfoFromCookie(r)
 		if userinfo != nil { // Already logged in
-			http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
+			http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther) // #nosec G710 -- ValidateLoginRedirect rebuilds the URL from the forwarded origin
 			return
 		}
 
@@ -899,7 +899,7 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 			return
 		}
 
-		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
+		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther) // #nosec G710 -- ValidateLoginRedirect rebuilds the URL from the forwarded origin
 	}
 }
 

@@ -195,7 +195,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 		return nil, err
 	}
 
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     authCookieName(r),
 		Value:    value,
 		Path:     "/",
@@ -209,7 +209,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 
 // ClearCookie clears the auth cookie
 func ClearCookie(r *http.Request) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     authCookieName(r),
 		Value:    "",
 		Path:     "/",
@@ -242,7 +242,7 @@ func clearLegacyCookie(r *http.Request) []*http.Cookie {
 		return nil
 	}
 	legacy := func(domain string) *http.Cookie {
-		c := ClearCookie(r)
+		c := ClearCookie(r) // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		c.Name = config.CookieName
 		c.Domain = domain
 		return c
@@ -296,7 +296,7 @@ func isCSRFCookie(r *http.Request, name string) bool {
 // the callback path with a top level cross-site GET, and the cookie has to be
 // sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     csrfCookieName(r, stateToken(nonce)),
 		Value:    nonce,
 		Path:     "/",
@@ -310,7 +310,7 @@ func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 
 // ClearCSRFCookie makes an expired csrf cookie to clear csrf cookie
 func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     c.Name,
 		Value:    "",
 		Path:     "/",
