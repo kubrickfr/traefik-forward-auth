@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -82,36 +81,39 @@ func (g *Google) ExchangeCode(redirectURI, code string) (string, error) {
 	form.Set("redirect_uri", redirectURI)
 	form.Set("code", code)
 
-	res, err := http.PostForm(g.TokenURL.String(), form)
+	res, err := httpClient.PostForm(g.TokenURL.String(), form)
 	if err != nil {
 		return "", err
 	}
+	defer res.Body.Close()
 
 	var token token
-	defer res.Body.Close()
-	err = json.NewDecoder(res.Body).Decode(&token)
+	if err := decodeResponse(res, "token endpoint", &token); err != nil {
+		return "", err
+	}
+	if token.Token == "" {
+		return "", errors.New("token endpoint response has no access_token")
+	}
 
-	return token.Token, err
+	return token.Token, nil
 }
 
 // GetUser uses the given token and returns a userID located at the json path
 func (g *Google) GetUser(token string) (any, error) {
-	client := &http.Client{}
 	req, err := http.NewRequest("GET", g.UserURL.String(), nil)
 	if err != nil {
 		return "", err
 	}
 
 	req.Header.Add("Authorization", fmt.Sprintf("Bearer %s", token))
-	res, err := client.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
 
 	var userinfo any
-	err = json.NewDecoder(res.Body).Decode(&userinfo)
-	if err != nil {
+	if err := decodeResponse(res, "user info endpoint", &userinfo); err != nil {
 		return "", err
 	}
 	return userinfo, nil

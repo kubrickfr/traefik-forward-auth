@@ -151,3 +151,63 @@ func TestGoogleGetUser(t *testing.T) {
 		"verified_email": true,
 	}, userinfo)
 }
+
+func TestGoogleExchangeCodeFailures(t *testing.T) {
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "error status",
+			handler: serveStatus(500, `{"error":"invalid_grant","error_description":"secret-detail"}`),
+			wantErr: "token endpoint returned HTTP 500",
+		},
+		{
+			name:    "missing token",
+			handler: serveStatus(200, `{"token_type":"Bearer"}`),
+			wantErr: "token endpoint response has no access_token",
+		},
+		{
+			name:    "oversized body",
+			handler: serveOversized("access_token"),
+			wantErr: "token endpoint response exceeds 1048576 bytes",
+		},
+		{
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, func(u *url.URL) error {
+		p := Google{
+			ClientID:     "idtest",
+			ClientSecret: "sectest",
+			TokenURL:     u.JoinPath("/token"),
+		}
+		token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+		assert.Empty(t, token)
+		return err
+	})
+}
+
+func TestGoogleGetUserFailures(t *testing.T) {
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "unauthorized",
+			handler: serveStatus(401, `{"error":{"code":401,"message":"secret-detail"}}`),
+			wantErr: "user info endpoint returned HTTP 401",
+		},
+		{
+			name:    "oversized body",
+			handler: serveOversized("id"),
+			wantErr: "user info endpoint response exceeds 1048576 bytes",
+		},
+		{
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, func(u *url.URL) error {
+		p := Google{UserURL: u.JoinPath("/userinfo")}
+		_, err := p.GetUser("123456789")
+		return err
+	})
+}

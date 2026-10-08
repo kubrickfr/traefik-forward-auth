@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -82,16 +81,14 @@ func (o *GenericOAuth) GetUser(token string) (any, error) {
 		req.URL.RawQuery = q.Encode()
 	}
 
-	client := &http.Client{}
-	res, err := client.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
 
 	var userinfo any
-	err = json.NewDecoder(res.Body).Decode(&userinfo)
-	if err != nil {
+	if err := decodeResponse(res, "user info endpoint", &userinfo); err != nil {
 		return "", err
 	}
 	return userinfo, nil

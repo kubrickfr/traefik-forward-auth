@@ -2,11 +2,16 @@ package provider
 
 import (
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // Utilities
@@ -47,4 +52,122 @@ func (s *OAuthServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.t.Fatal("Unrecognised request: ", r.Method, r.URL, string(body))
 	}
+}
+
+// shortenClientTimeout swaps httpClient for one with a short timeout for the
+// duration of the test, so that a stalled provider fails fast
+func shortenClientTimeout(t *testing.T) {
+	original := httpClient
+	httpClient = &http.Client{Timeout: 100 * time.Millisecond}
+	t.Cleanup(func() { httpClient = original })
+}
+
+// maxCallDuration bounds how long a call to a stalled provider may take under
+// shortenClientTimeout: well above its timeout, well below the 5-second
+// deadline of OAuthExchangeCode, so that only the client timeout can meet it
+const maxCallDuration = 2 * time.Second
+
+// newProviderServer serves handler and returns its URL
+func newProviderServer(t *testing.T, handler http.HandlerFunc) *url.URL {
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	u, _ := url.Parse(server.URL)
+	return u
+}
+
+// serveStatus responds with the given status and JSON body
+func serveStatus(code int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		fmt.Fprint(w, body)
+	}
+}
+
+// serveOversized responds with a well-formed JSON object of more than
+// maxResponseSize bytes, the field carrying the bulk of it
+func serveOversized(field string) http.HandlerFunc {
+	return serveStatus(200, fmt.Sprintf(`{%q:%q}`, field, strings.Repeat("a", maxResponseSize)))
+}
+
+// serveStalled never responds, until the client gives up. It reads the request
+// body first, as net/http only notices the client hanging up once it has been
+// consumed.
+func serveStalled(w http.ResponseWriter, r *http.Request) {
+	io.Copy(io.Discard, r.Body)
+	select {
+	case <-r.Context().Done():
+	case <-time.After(10 * time.Second):
+	}
+}
+
+// providerFailure is a provider response that a call must turn into an error
+type providerFailure struct {
+	name    string
+	handler http.HandlerFunc
+	wantErr string
+	stalled bool
+}
+
+// assertCallFails runs call against each failure in turn, and checks that it
+// returns the expected error, and does so promptly
+func assertCallFails(t *testing.T, failures []providerFailure, call func(u *url.URL) error) {
+	for _, f := range failures {
+		t.Run(f.name, func(t *testing.T) {
+			if f.stalled {
+				shortenClientTimeout(t)
+			}
+			u := newProviderServer(t, f.handler)
+
+			start := time.Now()
+			err := call(u)
+			elapsed := time.Since(start)
+
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), f.wantErr)
+				assert.NotContains(t, err.Error(), "secret-detail", "error should not echo the response body")
+			}
+			assert.Less(t, elapsed, maxCallDuration, "call should not wait on the provider")
+		})
+	}
+}
+
+// Tests
+
+func TestDecodeResponse(t *testing.T) {
+	assert := assert.New(t)
+
+	response := func(code int, body string) *http.Response {
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}
+	}
+
+	// A body of exactly maxResponseSize bytes is accepted
+	body := `{"a":"b"}`
+	body += strings.Repeat(" ", maxResponseSize-len(body))
+	var v any
+	err := decodeResponse(response(200, body), "test endpoint", &v)
+	assert.NoError(err)
+	assert.Equal(m{"a": "b"}, v)
+
+	// One byte more is rejected, even though it is only whitespace
+	err = decodeResponse(response(200, body+" "), "test endpoint", &v)
+	assert.EqualError(err, "test endpoint response exceeds 1048576 bytes")
+
+	// Any 2xx is accepted
+	err = decodeResponse(response(203, `{}`), "test endpoint", &v)
+	assert.NoError(err)
+
+	// Other statuses are rejected without echoing the body
+	for _, code := range []int{199, 302, 401, 500} {
+		err = decodeResponse(response(code, `{"error":"secret-detail"}`), "test endpoint", &v)
+		assert.EqualError(err, fmt.Sprintf("test endpoint returned HTTP %d", code))
+	}
+
+	// A truncated body is rejected
+	err = decodeResponse(response(200, `{"a":"b`), "test endpoint", &v)
+	assert.ErrorContains(err, "decoding test endpoint response")
+
+	// So is trailing data
+	err = decodeResponse(response(200, `{"a":"b"}{"c":"d"}`), "test endpoint", &v)
+	assert.ErrorContains(err, "decoding test endpoint response")
 }

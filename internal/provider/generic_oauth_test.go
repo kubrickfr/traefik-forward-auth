@@ -145,3 +145,74 @@ func TestGenericOAuthGetUser(t *testing.T) {
 		"verified_email": true,
 	}, userinfo)
 }
+
+func TestGenericOAuthExchangeCodeFailures(t *testing.T) {
+	// The oauth2 library checks the status itself, and echoes the body of an
+	// error response in its error, so only a bounded body and the client
+	// timeout are checked here
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "oversized body",
+			handler: serveOversized("access_token"),
+			wantErr: "cannot parse json",
+		},
+		{
+			// The client timeout, not the 5-second deadline, cuts it short
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, func(u *url.URL) error {
+		p := GenericOAuth{
+			AuthURL:      "https://provider.com/oauth2/auth",
+			TokenURL:     u.JoinPath("/token").String(),
+			UserURL:      "https://provider.com/oauth2/user",
+			ClientID:     "idtest",
+			ClientSecret: "sectest",
+		}
+		if err := p.Setup(); err != nil {
+			t.Fatal(err)
+		}
+		p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+
+		token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+		assert.Empty(t, token)
+		return err
+	})
+}
+
+func TestGenericOAuthGetUserFailures(t *testing.T) {
+	assertCallFails(t, []providerFailure{
+		{
+			name:    "unauthorized",
+			handler: serveStatus(401, `{"error":"invalid_token","error_description":"secret-detail"}`),
+			wantErr: "user info endpoint returned HTTP 401",
+		},
+		{
+			name:    "oversized body",
+			handler: serveOversized("id"),
+			wantErr: "user info endpoint response exceeds 1048576 bytes",
+		},
+		{
+			name:    "stalled",
+			handler: serveStalled,
+			wantErr: "Client.Timeout exceeded",
+			stalled: true,
+		},
+	}, func(u *url.URL) error {
+		p := GenericOAuth{
+			AuthURL:      "https://provider.com/oauth2/auth",
+			TokenURL:     "https://provider.com/oauth2/token",
+			UserURL:      u.JoinPath("/userinfo").String(),
+			ClientID:     "idtest",
+			ClientSecret: "sectest",
+			TokenStyle:   "header",
+		}
+		if err := p.Setup(); err != nil {
+			t.Fatal(err)
+		}
+		_, err := p.GetUser("123456789")
+		return err
+	})
+}
