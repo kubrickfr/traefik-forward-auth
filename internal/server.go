@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -47,8 +48,13 @@ func (s *Server) buildRoutes() {
 		log.Fatal(err)
 	}
 
-	// Let's build a router
-	for name, rule := range config.Rules {
+	// Let's build a router. The muxer tries routes by descending priority,
+	// and routes of equal priority in the order they were added, so add them
+	// in the order of their names: a tie between rules is broken by name,
+	// rather than by the order a walk of the map happens to take, which
+	// changes from one start to the next.
+	for _, name := range slices.Sorted(maps.Keys(config.Rules)) {
+		rule := config.Rules[name]
 		// err should not occur because rule is validated beforehand
 		authPred := lo.Must(authrule.NewAuthRule(rule.AuthRule, config.InfoFields))
 		handler := s.Handler(rule.Action, config.Provider, name, authPred)

@@ -477,6 +477,31 @@ headers:
 		})
 	}
 
+	// The built-in callback and health rules share a priority, so a shared
+	// path would hand direct health probes to the callback handler
+	configWithCallbackPath := func(path string) string {
+		return `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+callback-path: ` + path + `
+`
+	}
+	for _, path := range []string{"/healthz", "healthz"} {
+		t.Run("callback path "+path+" collides with the health probe", func(t *testing.T) {
+			_, err := NewConfig(prepareTmpFile("*.yaml", configWithCallbackPath(path)))
+			require.Error(t, err)
+			assert.Equal(t, `"callback-path" must not be "/healthz": it collides with the built-in health probe`, err.Error())
+		})
+	}
+	t.Run("callback path next to the health probe", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithCallbackPath("/healthz/callback")))
+		require.NoError(t, err)
+		assert.Equal(t, "Path(`/healthz/callback`)", c.Rules["callback"].RouteRule)
+	})
+
 	t.Run("invalid auth rule", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
 secret: test-secret-at-least-32-bytes-long

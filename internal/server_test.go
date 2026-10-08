@@ -2388,6 +2388,37 @@ func TestServerHealthOutranksOperatorRules(t *testing.T) {
 	}
 }
 
+func TestServerEqualPriorityRulesInNameOrder(t *testing.T) {
+	for _, order := range []struct {
+		first, second string
+		want          int
+	}{
+		{"allow", "auth", 200},
+		{"auth", "allow", 303},
+	} {
+		t.Run(order.first+" first", func(t *testing.T) {
+			// Rules of equal priority are tried in the order of their names,
+			// whatever the order the config map yields them in
+			loadTestConfig(t, `
+  a:
+    action: `+order.first+`
+    route-rule: `+"PathPrefix(`/x`)"+`
+    priority: 50
+  b:
+    action: `+order.second+`
+    route-rule: `+"PathPrefix(`/x`)"+`
+    priority: 50
+`)
+
+			// Each request builds the routes anew, from a fresh walk of the map
+			for i := range 20 {
+				res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+				require.Equal(t, order.want, res.StatusCode, "request %d to /x should be handled by rule a, %s", i, order.first)
+			}
+		})
+	}
+}
+
 func TestServerDefaultProvider(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

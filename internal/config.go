@@ -196,6 +196,12 @@ func (c *Config) setup() error {
 	if len(c.CallbackPath) > 0 && c.CallbackPath[0] != '/' {
 		c.CallbackPath = "/" + c.CallbackPath
 	}
+	// The built-in callback and health rules share builtinRoutePriority, so
+	// on a shared path the tie would go to "callback" by name, and a probe
+	// made to the gateway itself would reach the callback handler
+	if c.CallbackPath == healthPath {
+		return fmt.Errorf("\"callback-path\" must not be %q: it collides with the built-in health probe", healthPath)
+	}
 	c.lifetimeDuration = time.Second * time.Duration(c.Lifetime)
 
 	if err := c.parseTrustedNetworks(); err != nil {
@@ -291,6 +297,9 @@ func emptyEntry[T any](m map[string]*T) (string, bool) {
 // outrank every other rule.
 const builtinRoutePriority = 1 << 20
 
+// healthPath is the path of the built-in health rule, see builtinRules
+const healthPath = "/healthz"
+
 // builtinRules returns the rules the gateway defines unless the operator
 // does, by name: a catch-all "default" rule that authenticates, at the lowest
 // priority, the "callback" rule on the callback path, and the "health" rule,
@@ -314,7 +323,7 @@ func (c *Config) builtinRules() map[string]*Rule {
 		"health": {
 			Action: "allow",
 			// No overlay
-			RouteRule: "!HeaderRegexp(`X-Forwarded-Host`, `.+`) && Path(`/healthz`)",
+			RouteRule: fmt.Sprintf("!HeaderRegexp(`X-Forwarded-Host`, `.+`) && Path(`%s`)", healthPath),
 			Priority:  builtinRoutePriority,
 			AuthRule:  "",
 		},
@@ -468,6 +477,7 @@ type Rule struct {
 	// needs a priority above any rule that could also match its path, while
 	// one named "default" needs -10000, that of the built-in one, to stay
 	// below every other rule.
+	// Rules of equal priority are tried in the order of their names.
 	Priority int `mapstructure:"priority"`
 	// AuthRule defines whether a user is allowed to pass *after* authenticating the user.
 	// Headers will be set *only when* this AuthRule passes.
