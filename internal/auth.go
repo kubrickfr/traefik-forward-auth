@@ -34,24 +34,76 @@ func GetRedirectURI(r *http.Request) string {
 	return "/"
 }
 
+// ValidateLoginRedirect validates the redirect of the login and logout actions
+// and returns the absolute URL to send the user to.
+//
+// The redirect must stay on the origin the request was made to, as given by
+// X-Forwarded-Proto and X-Forwarded-Host, and must take one of two shapes:
+//   - an absolute path, such as "/foo?bar=1", which is resolved against it;
+//   - an absolute URL on it, whose scheme and host, port included, match
+//     exactly, and which carries no userinfo.
+//
+// Anything else is rejected, fragments included. The result is rebuilt from
+// the request origin and the path and query of the redirect, rather than by
+// serialising what was parsed, so that an input the parser read differently,
+// such as the opaque "https:evil.com" that browsers resolve to
+// "https://evil.com/", cannot reach the Location header. Since the result
+// always names the host, a path starting with "//" stays a path on it.
 func ValidateLoginRedirect(r *http.Request, redirect string) (*url.URL, error) {
+	proto := r.Header.Get("X-Forwarded-Proto")
+	host := r.Header.Get("X-Forwarded-Host")
+	if proto != "http" && proto != "https" {
+		return nil, fmt.Errorf("unsupported request scheme %q", proto)
+	}
+	if host == "" {
+		// Without a host, an absolute path such as "/evil.com" would come out
+		// as "https:///evil.com", which browsers resolve to evil.com.
+		return nil, errors.New("request host is missing")
+	}
+
+	// Browsers read a leading "/\" as "//". The result being absolute, it could
+	// not leave the host either, but nothing legitimate starts that way.
+	switch {
+	case redirect == "":
+		return nil, errors.New("redirect is empty")
+	case strings.HasPrefix(redirect, `/\`):
+		return nil, errors.New(`path must not start with "/\"`)
+	case strings.Contains(redirect, "#"):
+		return nil, errors.New("fragment not allowed")
+	}
+
+	// Unlike Parse, ParseRequestURI reads a leading "//" as part of the path
+	// rather than as the start of an authority.
 	u, err := url.ParseRequestURI(redirect)
 	if err != nil {
-		return nil, fmt.Errorf("invalid path: %w", err)
+		// Report the cause only, the url.Error would echo the input back
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("must be an absolute path or an absolute URL: %w", err)
 	}
 
-	requestScheme := r.Header.Get("X-Forwarded-Proto")
-	requestHost := r.Header.Get("X-Forwarded-Host")
-	if u.Scheme != "" && u.Scheme != requestScheme {
-		return nil, fmt.Errorf("invalid redirect: scheme mismatch")
-	}
-	if u.Host != "" && u.Host != requestHost {
-		return nil, fmt.Errorf("invalid redirect: host mismatch")
+	if !strings.HasPrefix(redirect, "/") {
+		switch {
+		case u.Opaque != "":
+			return nil, errors.New("URL without an authority not allowed, expected scheme://host/path")
+		case u.User != nil:
+			return nil, errors.New("userinfo not allowed")
+		case u.Scheme != proto:
+			return nil, fmt.Errorf("scheme mismatch, expected %q", proto)
+		case u.Host != host:
+			return nil, fmt.Errorf("host mismatch, expected %q", host)
+		}
 	}
 
-	u.Scheme = requestScheme
-	u.Host = requestHost
-	return u, nil
+	return &url.URL{
+		Scheme:   proto,
+		Host:     host,
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+	}, nil
 }
 
 // ValidateRedirect validates that the given redirect is valid and permitted for

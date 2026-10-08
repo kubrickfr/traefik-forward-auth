@@ -347,7 +347,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		}).Info("Successfully generated auth cookie, redirecting user.")
 
 		// Redirect
-		http.Redirect(w, r, redirectURL.String(), http.StatusTemporaryRedirect)
+		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
 	}
 }
 
@@ -373,7 +373,7 @@ func (s *Server) LoginHandler(providerName string) http.HandlerFunc {
 		// Get user
 		userinfo := GetUserinfoFromCookie(r)
 		if userinfo != nil { // Already logged in
-			http.Redirect(w, r, redirectURL.String(), http.StatusTemporaryRedirect)
+			http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
 			return
 		}
 
@@ -408,7 +408,7 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 			return
 		}
 
-		http.Redirect(w, r, redirectURL.String(), http.StatusTemporaryRedirect)
+		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
 	}
 }
 
@@ -453,9 +453,10 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 			"\"insecure-cookie\" config option to permit cookies via http.")
 	}
 
-	// Forward them on
+	// Forward them on. 303 rather than 307, which would have the browser
+	// replay an unauthenticated POST, body included, to the provider.
 	loginURL := p.GetLoginURL(redirectUri(r), MakeState(returnUrl, p, nonce), allowPrompt)
-	http.Redirect(w, r, loginURL, http.StatusTemporaryRedirect)
+	http.Redirect(w, r, loginURL, http.StatusSeeOther)
 
 	logger.WithFields(logrus.Fields{
 		"csrf_cookie": csrf.Name,
