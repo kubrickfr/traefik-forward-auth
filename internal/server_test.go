@@ -2914,3 +2914,103 @@ func TestLoggerBoundsRequestValues(t *testing.T) {
 		assert.Contains(v, "...[truncated ", "%s field should say it was cut", field)
 	}
 }
+
+func TestLoggerBoundsHandlerValues(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["login"] = &Rule{Action: "login", RouteRule: "Path(`/_oauth/login`)", Priority: 1, AuthRule: "True()"}
+	config.Rules["logout"] = &Rule{Action: "logout", RouteRule: "Path(`/_oauth/logout`)", Priority: 1, AuthRule: "True()"}
+
+	nonce := "12345678901234567890123456789012"
+	server, serverURL := NewOAuthServer(t, DeriveFlowParams(config.secretBytes, nonce).PKCEVerifier)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/token"}
+	config.Providers.Google.UserURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/userinfo"}
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+	log.SetLevel(logrus.DebugLevel)
+
+	// RootHandler refuses an X-Forwarded-Uri past maxForwardedURILen, so a
+	// longer query only arrives on a request made to the gateway itself,
+	// which is routed on its own URL
+	direct := func(target string) *http.Request {
+		req := newHTTPRequest("GET", target)
+		req.Header.Del("X-Forwarded-Uri")
+		return req
+	}
+
+	// Every message and field of what the request logged is bounded, and the
+	// given fields, which held a 10 KiB value, say that they were cut
+	bound := maxLoggedURILen + len("Invalid redirect in logout: ") + len("...[truncated 99999 bytes]")
+	assertBounded := func(what string, cut ...string) {
+		t.Helper()
+		entries := hook.AllEntries()
+		hook.Reset()
+		require.NotEmpty(t, entries, what)
+		fields := map[string]string{}
+		for _, e := range entries {
+			assert.LessOrEqual(len(e.Message), bound, "%s: message %.80q should be bounded", what, e.Message)
+			for k, v := range e.Data {
+				s := fmt.Sprint(v)
+				assert.LessOrEqual(len(s), bound, "%s: field %s should be bounded", what, k)
+				fields[k] += s
+			}
+		}
+		for _, k := range cut {
+			assert.Contains(fields[k], "...[truncated ", "%s: field %s should say it was cut", what, k)
+		}
+	}
+	long := strings.Repeat("x", 10<<10)
+
+	// A 10 KiB redirect whose port the parser refuses, quoting it in its error
+	for _, path := range []string{"/_oauth/login", "/_oauth/logout"} {
+		res, _ := doHttpRequest(direct("http://example.com"+path+"?redirect="+url.QueryEscape("http://example.com:"+long)), nil)
+		assert.Equal(400, res.StatusCode, path)
+		assertBounded(path, "received_redirect")
+	}
+
+	// A 10 KiB state, carrying a redirect to another host, or a provider
+	state := MakeState("http://evil.example/"+long, &config.Providers.Google, nonce)
+	req := direct("http://example.com/_oauth?state=" + url.QueryEscape(state))
+	res, _ := doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(401, res.StatusCode)
+	assertBounded("callback with a long redirect", "received_redirect")
+
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(stateToken(nonce)+":"+long+":http://example.com/"))
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(401, res.StatusCode)
+	assertBounded("callback with a long provider", "provider", "error")
+
+	// A 10 KiB error parameter, as from the provider
+	state = MakeState("http://example.com/", &config.Providers.Google, nonce)
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&error=" + long)
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(500, res.StatusCode)
+	assertBounded("callback with a long provider error", "provider_error")
+
+	// A 10 KiB state carrying a valid redirect, which goes into the login URL
+	// of the retry, and into the redirect field of a completed login
+	state = MakeState("http://example.com/"+long, &config.Providers.Google, nonce)
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&error=login_required")
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(303, res.StatusCode)
+	assertBounded("callback retried without prompt", "login_url")
+
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&code=c")
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(303, res.StatusCode)
+	assertBounded("completed callback", "redirect")
+
+	// The cookie names s.logger lists stop at the bound, and count the rest
+	req = newHTTPRequest("GET", "http://example.com/x")
+	for i := range 100 {
+		req.AddCookie(&http.Cookie{Name: fmt.Sprintf("c%03d_%s", i, strings.Repeat("n", 100)), Value: "v"})
+	}
+	names := cookieNames(req)
+	listed := names[:len(names)-1]
+	assert.LessOrEqual(len(strings.Join(listed, "")), maxLoggedURILen)
+	assert.Equal(fmt.Sprintf("...[%d more]", 100-len(listed)), names[len(names)-1])
+	assert.Equal(fmt.Sprintf("c%03d_%s", len(listed)-1, strings.Repeat("n", 100)), listed[len(listed)-1],
+		"the names should be listed in order up to the bound")
+}
