@@ -82,7 +82,7 @@ func TestServerRootHandler(t *testing.T) {
 }
 
 func TestHasDotSegment(t *testing.T) {
-	// Paths as url.Parse leaves them in URL.Path, already decoded once
+	// Paths as url.ParseRequestURI leaves them in URL.Path, already decoded once
 	tests := []struct {
 		path string
 		want bool
@@ -133,12 +133,20 @@ func TestServerRootHandlerRejectsDotSegments(t *testing.T) {
 		"/public/foo%20bar",
 		"/public/a;b=c/d",
 		"/public/x?redirect=../y",
+		// Absolute-form request targets still parse
+		"http://example.com/public/x",
 	} {
 		assert.Equal(200, statusFor(uri), "%q should be allowed", uri)
 	}
 
-	code := statusFor("/private/page")
-	assert.True(300 <= code && code < 400, "/private/page should be redirected to login, got %d", code)
+	for _, uri := range []string{
+		"/private/page",
+		// A path, not the host "admin" followed by "/public"
+		"//admin/public",
+	} {
+		code := statusFor(uri)
+		assert.True(300 <= code && code < 400, "%q should be redirected to login, got %d", uri, code)
+	}
 
 	for _, uri := range []string{
 		"/public%2F..%2Fadmin",
@@ -152,9 +160,12 @@ func TestServerRootHandlerRejectsDotSegments(t *testing.T) {
 		"/public/%252e%252e/admin",
 		"/public/..?x=1",
 		"/%zz",
+		// Not a request target. url.Parse took it for an empty path, which
+		// matched no rule, not even the default PathPrefix(`/`), and got a
+		// 404; Traefik always sends a path starting with "/"
+		"?x=1",
 		// Routed, this would match no allow rule and be redirected, so a
 		// 400 shows the check runs first
-
 		"/private/../public/x",
 	} {
 		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
@@ -203,6 +214,142 @@ func TestServerRootHandlerLogsRejection(t *testing.T) {
 	require.True(t, ok, "path field should be a string")
 	assert.NotContains(path, "\n")
 	assert.Equal("/public//../x", path)
+}
+
+func TestDecodedRoutingView(t *testing.T) {
+	assert := assert.New(t)
+
+	tests := []struct {
+		uri, wantPath, wantEscapedPath string
+	}{
+		{"/a%2Fb%5Cc/d", "/a/b/c/d", "/a/b/c/d"},
+		// Kept literal, as the muxer keeps their escapes
+		{"/wiki/Foo_(bar)!'*[x]", "/wiki/Foo_(bar)!'*[x]", "/wiki/Foo_(bar)!'*[x]"},
+		{"/wiki/Foo_%28bar%29", "/wiki/Foo_(bar)", "/wiki/Foo_(bar)"},
+		// Escaped again, and not mistaken for an escaped "("
+		{"/foo%20bar/100%25/%2528", "/foo bar/100%/%28", "/foo%20bar/100%25/%2528"},
+	}
+	for _, tt := range tests {
+		u, err := url.ParseRequestURI(tt.uri + "?q=1")
+		require.NoError(t, err)
+		r := httptest.NewRequest("GET", "/", nil)
+		r.URL = u
+
+		view := decodedRoutingView(r)
+		assert.Equal(tt.wantPath, view.URL.Path, "path of %q", tt.uri)
+		assert.Equal(tt.wantEscapedPath, view.URL.EscapedPath(), "escaped path of %q", tt.uri)
+		assert.Equal("q=1", view.URL.RawQuery, "query of %q", tt.uri)
+		assert.Equal(tt.uri, r.URL.EscapedPath(), "%q should be left as it is in r", tt.uri)
+	}
+}
+
+func TestServerRootHandlerRejectsDecodedRuleMismatch(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["api"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/api`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	config.Rules["api-admin"] = &Rule{
+		Action:    "auth",
+		RouteRule: "PathPrefix(`/api/admin`)",
+		Priority:  200,
+		AuthRule:  "True()",
+	}
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	assert.Equal(200, statusFor("/api/x"), "/api/x should be allowed")
+
+	for _, uri := range []string{
+		"/api/admin/x",
+		// The muxer decodes a lower-case %2f, so both views agree
+		"/api%2fadmin/x",
+	} {
+		code := statusFor(uri)
+		assert.True(300 <= code && code < 400, "%q should be redirected to login, got %d", uri, code)
+	}
+
+	// The gateway routes these on PathPrefix(`/api`), while a backend that
+	// decodes the path serves /api/admin/x
+	for _, uri := range []string{
+		"/api%2Fadmin/x",
+		"/api%5Cadmin/x",
+		"/api%2Fadmin%0a/x",
+	} {
+		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
+	}
+
+	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
+		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
+	})
+	require.Len(t, entries, 3)
+	assert.Equal("/api%2Fadmin/x", entries[0].Data["path"])
+	assert.Equal("/api/admin/x", entries[0].Data["decoded_path"])
+	assert.Equal("/api%5Cadmin/x", entries[1].Data["path"])
+	assert.Equal("/api/admin/x", entries[1].Data["decoded_path"])
+	assert.Equal("/api%2Fadmin%0a/x", entries[2].Data["path"])
+	assert.Equal("/api/admin/x", entries[2].Data["decoded_path"], "newlines should be stripped")
+}
+
+func TestServerRootHandlerAllowsConsistentEncodedSlash(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["public"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/public`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// Both views select the allow rule
+	assert.Equal(200, statusFor("/public%2Fx"), "/public%%2Fx should be allowed")
+
+	// Both views select the default auth rule
+	code := statusFor("/projects/group%2Fname")
+	assert.True(300 <= code && code < 400, "/projects/group%%2Fname should be redirected to login, got %d", code)
+}
+
+func TestServerRootHandlerDecodedViewKeepsSubDelims(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["wiki"] = &Rule{
+		Action:    "allow",
+		RouteRule: "Path(`/wiki/Foo_(bar)`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// Both views route on "/wiki/Foo_(bar)"
+	assert.Equal(200, statusFor("/wiki/Foo_(bar)"), "literal parentheses should be allowed")
+
+	// The gateway keeps %28 and %29 and falls to the default auth rule, while
+	// a backend that decodes the path serves /wiki/Foo_(bar)
+	assert.Equal(400, statusFor("/wiki/Foo_%28bar%29"), "escaped parentheses should be rejected")
 }
 
 func TestServerAuthHandlerInvalid(t *testing.T) {

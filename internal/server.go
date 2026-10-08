@@ -60,14 +60,14 @@ func (s *Server) buildRoutes() {
 // RootHandler rejects the request before any rule gets to match it.
 //
 // path is the decoded path of the forwarded request, r.URL.Path, in which
-// url.Parse has already turned %2F, %2E and %5C, in either case, into "/", "."
-// and "\". The muxer routes on the escaped path instead, decoding only the
-// non-reserved escapes, so "/public%2F..%2Fadmin", "/public/%2e%2e/admin" and
-// "/public/..;/admin" all match PathPrefix(`/public`), while a backend that
-// decodes or normalises them serves /admin. Traefik's sanitizer cleans a
-// literal "/../" before the request gets here, but it works on the escaped
-// path and leaves the others alone, and the gateway does not rely on it for
-// the literal form either.
+// url.ParseRequestURI has already turned %2F, %2E and %5C, in either case,
+// into "/", "." and "\". The muxer routes on the escaped path instead,
+// decoding only the non-reserved escapes, so "/public%2F..%2Fadmin",
+// "/public/%2e%2e/admin" and "/public/..;/admin" all match
+// PathPrefix(`/public`), while a backend that decodes or normalises them
+// serves /admin. Traefik's sanitizer cleans a literal "/../" before the
+// request gets here, but it works on the escaped path and leaves the others
+// alone, and the gateway does not rely on it for the literal form either.
 //
 // "\" counts as a separator, as it does for some backends. Each segment is cut
 // at its first ";", which Tomcat and others read as the start of path
@@ -77,13 +77,12 @@ func (s *Server) buildRoutes() {
 // "100%", is only checked as it is. A ";" or "\" anywhere else is left alone,
 // so matrix parameters such as "/users;id=5/x" still route.
 //
-// Encoded slashes without a dot segment are not rejected. They cannot take
-// the decoded path out of a prefix the gateway matched, since that prefix has
-// no escapes and so survives decoding unchanged. They can still keep a
+// Encoded slashes without a dot segment are not rejected here. They cannot
+// take the decoded path out of a prefix the gateway matched, since that prefix
+// has no escapes and so survives decoding unchanged. They can still keep a
 // narrower rule from matching, such as PathPrefix(`/api/admin`) for
-// "/api%2Fadmin", and leave the request to a broader one: that is a question
-// of how overlapping rules are written, not of dot segments, and is out of
-// scope here.
+// "/api%2Fadmin", and leave the request to a broader one: RootHandler catches
+// that separately, by matching decodedRoutingView as well.
 func hasDotSegment(path string) bool {
 	for seg := range pathSegments(path) {
 		if isDotSegment(seg) {
@@ -113,6 +112,47 @@ func isDotSegment(seg string) bool {
 	return seg == "." || seg == ".."
 }
 
+// subDelimUnescaper undoes the escaping url.URL.EscapedPath applies to the
+// characters below, which a path may carry literally and which the muxer
+// treats as reserved, keeping their escapes as they are.
+var subDelimUnescaper = strings.NewReplacer(
+	"%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*", "%5B", "[", "%5D", "]",
+)
+
+// decodedRoutingView returns a copy of r, for matching only, whose path is the
+// one a backend that decodes the request path acts on. RootHandler matches
+// both r and this view, and rejects the request when they select different
+// rules, so that the rule deciding it is the one meant for the path the backend
+// serves.
+//
+// The muxer routes on the escaped path and keeps reserved escapes such as %2F
+// as they are, so to it "/api%2Fadmin/x" has a single segment where "/api" is
+// followed by "%2Fadmin": with an allow rule on PathPrefix(`/api`) and an auth
+// rule on PathPrefix(`/api/admin`), the request is allowed, and a backend that
+// decodes %2F, or reads "\" (%5C) as "/", serves /api/admin/x without
+// authentication. Encoded slashes are not rejected outright, though: some
+// applications carry them on purpose inside a single segment, like GitLab with
+// "/api/v4/projects/group%2Fname", and that is harmless as long as both
+// readings of the path select the same rule.
+//
+// The view's Path is r.URL.Path, already decoded, with "\" replaced by "/",
+// and its RawPath the escaped form of that, with the characters
+// subDelimUnescaper lists left literal, which is what the muxer would route on
+// had the decoded path been sent as is. Leaving RawPath empty would escape
+// them, and a plain "/wiki/Foo_(bar)" would then route differently in the two
+// views. Method, host, headers and query are shared with r.
+func decodedRoutingView(r *http.Request) *http.Request {
+	u := *r.URL
+	u.Path = strings.ReplaceAll(r.URL.Path, `\`, "/")
+	// With RawPath empty, EscapedPath escapes Path from scratch
+	u.RawPath = ""
+	u.RawPath = subDelimUnescaper.Replace(u.EscapedPath())
+
+	view := r.WithContext(r.Context())
+	view.URL = &u
+	return view
+}
+
 // RootHandler Overwrites the request method, host and URL with those from the
 // forwarded request so that it's correctly routed by mux
 func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +165,9 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 		r.Host = v
 	}
 	if v := r.Header.Get("X-Forwarded-Uri"); v != "" {
-		u, err := url.Parse(v)
+		// Parse it as a request target, so that "//admin/public" is a path
+		// rather than a host followed by "/public"
+		u, err := url.ParseRequestURI(v)
 		if err != nil {
 			// A *url.Error quotes the whole input, query included, which
 			// the logger's "uri" field already carries redacted: keep the
@@ -150,6 +192,23 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 			Warn("Rejecting request with a dot segment in its path")
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
+	}
+
+	// Reject a path that a decoding backend would see under another rule
+	if r.URL != nil {
+		view := decodedRoutingView(r)
+		index, _ := s.muxer.Match(r)
+		decodedIndex, _ := s.muxer.Match(view)
+		if index != decodedIndex {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithFields(logrus.Fields{
+					"path":         escapeNewlines(r.URL.EscapedPath()),
+					"decoded_path": escapeNewlines(view.URL.Path),
+				}).
+				Warn("Rejecting request whose decoded path matches another rule")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Pass to mux
