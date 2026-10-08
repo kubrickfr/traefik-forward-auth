@@ -432,38 +432,95 @@ func TestConfigGetProvider(t *testing.T) {
 }
 
 func TestConfigTrustedNetworks(t *testing.T) {
-	assert := assert.New(t)
-
-	tmpConfigFile := prepareTmpFile("*.yaml", `
+	trustedConfig := func(addrs ...string) string {
+		var b strings.Builder
+		b.WriteString(`
 secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
     client-secret: secret
 trusted-ip-addresses:
-  - 1.2.3.4
-  - 30.1.0.0/16
 `)
-	c, err := NewConfig(tmpConfigFile)
-	assert.NoError(err)
-
-	table := map[string]bool{
-		"1.2.3.3":           false,
-		"1.2.3.4":           true,
-		"1.2.3.5":           false,
-		"192.168.1.1":       false,
-		"30.1.0.1":          true,
-		"30.1.255.254":      true,
-		"30.2.0.1":          false,
-		"30.2.0.1, 1.2.3.4": true,
-		"1.2.3.4, 30.2.0.1": false,
+		for _, addr := range addrs {
+			fmt.Fprintf(&b, "  - %s\n", addr)
+		}
+		return b.String()
 	}
 
-	for in, want := range table {
-		got, err := c.IsIPAddressAuthenticated(in)
-		assert.NoError(err)
-		assert.Equal(want, got, "ip address: %s", in)
+	tests := []struct {
+		name    string
+		trusted []string
+		table   map[string]bool
+	}{
+		{
+			name:    "single ipv4 address",
+			trusted: []string{"1.2.3.4"},
+			table: map[string]bool{
+				"1.2.3.4":     true,
+				"1.2.3.3":     false,
+				"1.2.3.5":     false,
+				"2001:db8::1": false,
+			},
+		},
+		{
+			name:    "single ipv6 address",
+			trusted: []string{"2001:db8::1"},
+			table: map[string]bool{
+				"2001:db8::1":             true,
+				"2001:0db8:0:0:0:0:0:001": true,
+				"2001:db8::2":             false,
+				"2001:db8::":              false,
+				"1.2.3.4":                 false,
+			},
+		},
+		{
+			name:    "mixed list",
+			trusted: []string{"1.2.3.4", "30.1.0.0/16", "2001:db8::1", "2001:db8:1::/64"},
+			table: map[string]bool{
+				"1.2.3.3":                     false,
+				"1.2.3.4":                     true,
+				"1.2.3.5":                     false,
+				"192.168.1.1":                 false,
+				"30.1.0.1":                    true,
+				"30.1.255.254":                true,
+				"30.2.0.1":                    false,
+				"30.2.0.1, 1.2.3.4":           true,
+				"1.2.3.4, 30.2.0.1":           false,
+				"2001:db8::1":                 true,
+				"2001:db8::2":                 false,
+				"2001:db8:1::1":               true,
+				"2001:db8:1:0:ffff:ffff::":    true,
+				"2001:db8:1:1::1":             false,
+				"1.2.3.4, 2001:db8::1":        true,
+				"2001:db8::1, 2001:db8:2::1":  false,
+				"2001:db8:2::1, 2001:db8:1::": true,
+			},
+		},
 	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert := assert.New(t)
+
+			c, err := NewConfig(prepareTmpFile("*.yaml", trustedConfig(tt.trusted...)))
+			require.NoError(t, err)
+			require.Equal(t, tt.trusted, c.TrustedIPAddresses)
+
+			for in, want := range tt.table {
+				got, err := c.IsIPAddressAuthenticated(in)
+				assert.NoError(err)
+				assert.Equal(want, got, "ip address: %s", in)
+			}
+		})
+	}
+
+	t.Run("invalid entries are reported by their input", func(t *testing.T) {
+		for _, addr := range []string{"not-an-ip", "1.2.3.4.5", "30.1.0.0/33"} {
+			_, err := NewConfig(prepareTmpFile("*.yaml", trustedConfig(addr)))
+			assert.ErrorContains(t, err, addr)
+		}
+	})
 }
 
 func TestConfigRedacted(t *testing.T) {

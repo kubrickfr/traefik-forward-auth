@@ -448,6 +448,24 @@ func TestServerAuthHandlerTrustedIP_trusted(t *testing.T) {
 	assert.Equal(200, res.StatusCode, "trusted ip should be allowed")
 }
 
+func TestServerAuthHandlerTrustedIP_trustedIPv6(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.TrustedIPAddresses = []string{"2001:db8::1"}
+	require.NoError(t, config.parseTrustedNetworks())
+
+	// A single trusted IPv6 address should be allowed, and only that address
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	req.Header.Set("X-Forwarded-For", "2001:db8::1")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode, "trusted ipv6 address should be allowed")
+
+	req = newHTTPRequest("GET", "http://example.com/foo")
+	req.Header.Set("X-Forwarded-For", "2001:db8::2")
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode, "untrusted ipv6 address should not be allowed")
+}
+
 func TestServerAuthHandlerTrustedIP_notTrusted(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

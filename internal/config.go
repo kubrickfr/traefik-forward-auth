@@ -247,12 +247,20 @@ func (c *Config) parseTrustedNetworks() error {
 
 		ipAddr := net.ParseIP(addr)
 		if ipAddr == nil {
-			return fmt.Errorf("invalid ip address: '%s'", ipAddr)
+			return fmt.Errorf("invalid ip address: '%s'", addr)
 		}
 
+		// A single address is a network of one, with a mask as long as the
+		// address itself: /32 for IPv4, /128 for IPv6. ParseIP returns IPv4
+		// addresses in their 16-byte form, so normalise them to their 4-byte
+		// one first, as ParseCIDR does, for the mask length to match it.
+		if v4 := ipAddr.To4(); v4 != nil {
+			ipAddr = v4
+		}
+		bits := 8 * len(ipAddr)
 		c.trustedIPNetworks[i] = &net.IPNet{
 			IP:   ipAddr,
-			Mask: []byte{255, 255, 255, 255},
+			Mask: net.CIDRMask(bits, bits),
 		}
 	}
 
