@@ -146,6 +146,20 @@ func TestAuthValidateRedirect(t *testing.T) {
 
 	_, err = ValidateRedirect(
 		newRedirectRequest("http://auth.example.com/_oauth?state=123"),
+		"http://app.example.com:8443/profile",
+	)
+	assert.Nil(err, "Should allow a subdomain on another port when using auth host")
+
+	_, err = ValidateRedirect(
+		newRedirectRequest("http://auth.example.com/_oauth?state=123"),
+		"http://evilexample.com:8443/profile",
+	)
+	if assert.Error(err) {
+		assert.Equal(errStr, err.Error(), "Should not allow a port to hide a domain merely ending with the cookie domain")
+	}
+
+	_, err = ValidateRedirect(
+		newRedirectRequest("http://auth.example.com/_oauth?state=123"),
 		"http://auth.example.com/profile",
 	)
 	assert.Nil(err, "Should allow same domain when using auth host")
