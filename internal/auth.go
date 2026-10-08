@@ -277,18 +277,17 @@ func cookieDomain(requestHost string) string {
 	return domain
 }
 
-// Cookie domain
+// CSRF cookie domain
+//
+// In auth host mode the login starts on the requested host and completes on
+// the auth host, so the CSRF cookie is scoped to the cookie domain they share.
+// Otherwise the whole flow stays on the requested host, and an empty string
+// leaves the cookie host-only, for the same reason as in cookieDomain.
 func csrfCookieDomain(r *http.Request) string {
-	var host string
 	if use, domain, _ := useAuthDomain(r); use {
-		host = domain
-	} else {
-		host = r.Host
+		return domain
 	}
-
-	// Remove port
-	p := strings.Split(host, ":")
-	return p[0]
+	return ""
 }
 
 // Return matching cookie domain if exists

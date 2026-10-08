@@ -277,7 +277,7 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	// No cookie domain or auth url
 	c := MakeCSRFCookie(r, "12345678901234567890123456789012")
 	assert.Equal("_forward_auth_csrf_123456", c.Name)
-	assert.Equal("app.example.com", c.Domain)
+	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 	// Must stay "lax" so that the cookie survives the cross-site redirect back
 	// from the provider
 	assert.Equal(http.SameSiteLaxMode, c.SameSite)
@@ -286,14 +286,14 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12222278901234567890123456789012")
 	assert.Equal("_forward_auth_csrf_122222", c.Name)
-	assert.Equal("app.example.com", c.Domain)
+	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 
 	// With cookie domain and auth url
 	config.AuthHost = []string{"auth.example.com"}
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12333378901234567890123456789012")
 	assert.Equal("_forward_auth_csrf_123333", c.Name)
-	assert.Equal("example.com", c.Domain)
+	assert.Equal("example.com", c.Domain, "csrf cookie should be scoped to the cookie domain with auth host")
 }
 
 func TestAuthClearCSRFCookie(t *testing.T) {
@@ -302,12 +302,20 @@ func TestAuthClearCSRFCookie(t *testing.T) {
 
 	r, _ := http.NewRequest("GET", "http://example.com", nil)
 
+	// No cookie domain or auth url
 	c := ClearCSRFCookie(r, &http.Cookie{Name: "someCsrfCookie"})
 	assert.Equal("someCsrfCookie", c.Name)
+	assert.Equal("", c.Domain, "csrf cookie should be cleared host-only without auth host")
 	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 	if c.Value != "" {
 		t.Error("ClearCSRFCookie should create cookie with empty value")
 	}
+
+	// With cookie domain and auth url
+	config.AuthHost = []string{"auth.example.com"}
+	config.CookieDomains = []CookieDomain{"example.com"}
+	c = ClearCSRFCookie(r, &http.Cookie{Name: "someCsrfCookie"})
+	assert.Equal("example.com", c.Domain, "csrf cookie should be cleared on the cookie domain with auth host")
 }
 
 func TestAuthClearCookie(t *testing.T) {
