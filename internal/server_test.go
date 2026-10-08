@@ -471,10 +471,13 @@ func TestBackendPathViews(t *testing.T) {
 	assert.Greater(t, len(got), maxPathViews/2, "readings of %q", nearCapPath)
 	_, ok = readingsOf(adversarialPath)
 	assert.False(t, ok, "%q should have too many readings", adversarialPath)
+	// Under the cap at every level, but not in all
+	_, ok = readingsOf(spreadPath)
+	assert.False(t, ok, "%q should have too many readings", spreadPath)
 
 	// Too long to be read at all
-	_, ok = readingsOf("/" + strings.Repeat("a", maxForwardedPathLen))
-	assert.False(t, ok, "a path longer than maxForwardedPathLen should not be read")
+	_, ok = readingsOf("/" + strings.Repeat("a", maxForwardedURILen))
+	assert.False(t, ok, "a path longer than maxForwardedURILen should not be read")
 }
 
 // encodeDeep percent-encodes every byte of s, then encodes the "%" of each
@@ -487,11 +490,11 @@ func encodeDeep(s string, depth int) string {
 	return b.String()
 }
 
-// deepPath builds a path with a segment for each depth from 1 to 5, holding
-// each of seps encoded to that depth.
-func deepPath(seps ...string) string {
+// deepPath builds a path with a segment for each depth from 1 to maxDepth,
+// holding each of seps encoded to that depth.
+func deepPath(maxDepth int, seps ...string) string {
 	var b strings.Builder
-	for depth := 1; depth <= 1+maxExtraDecodes; depth++ {
+	for depth := 1; depth <= maxDepth; depth++ {
 		b.WriteString("/a")
 		for i, sep := range seps {
 			b.WriteString(encodeDeep(sep, depth))
@@ -501,11 +504,14 @@ func deepPath(seps ...string) string {
 	return b.String()
 }
 
+// Reading counts measured without the cap
 var (
-	// 50 readings, 90 bytes
-	nearCapPath = deepPath(";", "?")
-	// 600 readings without the cap, 205 bytes
-	adversarialPath = deepPath(";", "?", "//", "E")
+	// 14 readings, 24 bytes
+	nearCapPath = deepPath(3, ";")
+	// 600 readings, 205 bytes
+	adversarialPath = deepPath(1+maxExtraDecodes, ";", "?", "//", "E")
+	// 8, 12 and 8 readings after one, two and three decodings, 28 in all
+	spreadPath = deepPath(3, ";") + "/c" + encodeDeep("//", 1) + "b"
 )
 
 func TestServerRootHandlerRejectsDeeperReadings(t *testing.T) {
@@ -772,22 +778,32 @@ func TestServerRootHandlerBoundsPathWork(t *testing.T) {
 		return res.StatusCode
 	}
 
-	// Exactly maxForwardedPathLen bytes of "a/" segments
-	longest := "/public/" + strings.Repeat("a/", (maxForwardedPathLen-len("/public/"))/2)
-	require.Len(t, longest, maxForwardedPathLen)
-	assert.Equal(200, statusFor(longest), "a path of maxForwardedPathLen bytes should be allowed")
+	// Exactly maxForwardedURILen bytes of "a/" segments
+	longest := "/public/" + strings.Repeat("a/", (maxForwardedURILen-len("/public/"))/2)
+	require.Len(t, longest, maxForwardedURILen)
+	assert.Equal(200, statusFor(longest), "a path of maxForwardedURILen bytes should be allowed")
 	assert.Equal(200, statusFor("/public"+nearCapPath), "a path just under the cap on readings should be allowed")
 
-	assert.Equal(400, statusFor(longest+"a"), "a path longer than maxForwardedPathLen should be rejected")
+	assert.Equal(400, statusFor(longest+"a"), "a path longer than maxForwardedURILen should be rejected")
+	assert.Equal(400, statusFor("/public/x?q="+strings.Repeat("a", maxForwardedURILen)),
+		"a URI longer than maxForwardedURILen should be rejected, however short its path")
 	assert.Equal(400, statusFor("/public"+adversarialPath), "a path with too many readings should be rejected")
+
+	// The path is bounded too when the request comes without X-Forwarded-Uri
+	w := httptest.NewRecorder()
+	NewServer().RootHandler(w, httptest.NewRequest("GET", longest+"a", nil))
+	assert.Equal(400, w.Code, "a direct request with a path longer than maxForwardedURILen should be rejected")
 
 	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
 		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
 	})
-	require.Len(t, entries, 2)
-	assert.Equal("Rejecting request whose path is too long", entries[0].Message)
-	assert.Equal(maxForwardedPathLen+1, entries[0].Data["path_length"])
-	assert.Equal("Rejecting request whose path has too many readings", entries[1].Message)
+	require.Len(t, entries, 4)
+	assert.Equal("Rejecting request whose URI is too long", entries[0].Message)
+	assert.Equal(maxForwardedURILen+1, entries[0].Data["uri_length"])
+	assert.Equal("Rejecting request whose URI is too long", entries[1].Message)
+	assert.Equal("Rejecting request whose path has too many readings", entries[2].Message)
+	assert.Equal("Rejecting request whose path is too long", entries[3].Message)
+	assert.Equal(maxForwardedURILen+1, entries[3].Data["path_length"])
 }
 
 func TestServerRootHandlerDeliberateFalsePositives(t *testing.T) {
@@ -829,9 +845,9 @@ func BenchmarkBackendPathViews(b *testing.B) {
 		{"benign", "/api/v4/projects/group%2Fname/issues"},
 		{"near-cap", nearCapPath},
 		{"over-cap", adversarialPath},
-		{"longest", "/" + strings.Repeat("a/", maxForwardedPathLen/2-1) + "a"},
-		{"longest-near-cap", nearCapPath + strings.Repeat("z", maxForwardedPathLen-len(nearCapPath))},
-		{"longest-over-cap", adversarialPath + strings.Repeat("z", maxForwardedPathLen-len(adversarialPath))},
+		{"longest", "/" + strings.Repeat("a/", maxForwardedURILen/2-1) + "a"},
+		{"longest-near-cap", nearCapPath + strings.Repeat("z", maxForwardedURILen-len(nearCapPath))},
+		{"longest-over-cap", adversarialPath + strings.Repeat("z", maxForwardedURILen-len(adversarialPath))},
 	} {
 		u, err := url.ParseRequestURI(bb.uri)
 		require.NoError(b, err)

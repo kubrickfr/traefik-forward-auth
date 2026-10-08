@@ -26,6 +26,8 @@ func TestNewHTTPServer(t *testing.T) {
 	// seconds each and Google and generic-oauth at provider.CallTimeout at
 	// most, and the write timeout must outlast the slowest pair back to back
 	assert.Greater(server.WriteTimeout, 2*provider.CallTimeout, "write timeout should outlast the provider calls")
+	// Every header is the client's to choose, and Go's default is 1 MiB
+	assert.Equal(64<<10, server.MaxHeaderBytes, "request headers should be bounded below Go's default")
 }
 
 func TestListenAndServeExitsOnError(t *testing.T) {

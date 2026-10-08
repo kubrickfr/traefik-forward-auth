@@ -64,20 +64,24 @@ func (s *Server) buildRoutes() {
 // that is rejected outright rather than followed further.
 const maxExtraDecodes = 4
 
-// maxForwardedPathLen bounds the length of the path as forwarded, which
-// RootHandler checks before backendPathViews reads it in several ways. Real
-// paths are far shorter, and nginx and Apache refuse request lines past about
-// 8 KiB by default. Traefik itself accepts much longer ones, up to the 1 MiB
-// Go's HTTP server allows for a request's headers by default, so the gateway
-// sets its own bound.
-const maxForwardedPathLen = 8 << 10
+// maxForwardedURILen bounds the length of the forwarded URI, which RootHandler
+// checks before parsing it, and so of the path that backendPathViews reads in
+// several ways, which it checks as well, for a request that comes without
+// X-Forwarded-Uri. Real URIs are far shorter, and nginx and Apache refuse
+// request lines past about 8 KiB by default. Traefik itself accepts much
+// longer ones, up to the 1 MiB Go's HTTP server allows for a request's
+// headers by default, so the gateway sets its own bound.
+const maxForwardedURILen = 8 << 10
 
-// maxPathViews bounds how many readings backendPathViews lists. Real paths
-// have one to three, or a few more for a path that is both encoded and
-// carries path parameters, while a path built with ";", "/", "\" or "?"
-// escaped to several depths can multiply them into the thousands, each to be
-// matched against every rule. Such a path is rejected outright instead.
-const maxPathViews = 64
+// maxPathViews bounds how many readings backendPathViews lists, each of which
+// is matched against the rules. Real paths have one to four: one for a plain
+// or singly encoded path, such as "/projects/group%2Fname", two with capitals,
+// as in "/Account/Login", three with a path parameter, as in
+// "/users;jsessionid=ABC/profile", and four for "/a%252Fb;p/c", both double
+// encoded and with a parameter. A path built with ";", "/", "\" or "?" escaped
+// to several depths can multiply them into the thousands, and is rejected
+// outright instead.
+const maxPathViews = 16
 
 // pathReading is one way a backend might read the path of a forwarded request.
 type pathReading struct {
@@ -98,7 +102,7 @@ func forwardedPath(r *http.Request) string {
 
 // backendPathViews returns the readings of r's path that a backend might act
 // on, and false if it has too many readings to list: if it is longer than
-// maxForwardedPathLen, still decodes to something else after the bound on
+// maxForwardedURILen, still decodes to something else after the bound on
 // decoding, or has more than maxPathViews readings. RootHandler
 // rejects the request unless every reading is free of dot segments and selects
 // the same rule as r itself, so that whichever way the backend reads the path,
@@ -183,7 +187,7 @@ func forwardedPath(r *http.Request) string {
 // adds "/a/b" to the readings of "/a//b" rather than replacing it.
 func backendPathViews(r *http.Request) ([]pathReading, bool) {
 	forwarded := forwardedPath(r)
-	if len(forwarded) > maxForwardedPathLen {
+	if len(forwarded) > maxForwardedURILen {
 		return nil, false
 	}
 
@@ -446,6 +450,14 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 		r.Host = v
 	}
 	if v := r.Header.Get("X-Forwarded-Uri"); v != "" {
+		if len(v) > maxForwardedURILen {
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithField("uri_length", len(v)).
+				Warn("Rejecting request whose URI is too long")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
 		// Parse it as a request target, so that "//admin/public" is a path
 		// rather than a host followed by "/public"
 		u, err := url.ParseRequestURI(v)
@@ -470,7 +482,7 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 	// might act on: none may have a dot segment, and all must select the rule
 	// the request itself does
 	if r.URL != nil {
-		if n := len(forwardedPath(r)); n > maxForwardedPathLen {
+		if n := len(forwardedPath(r)); n > maxForwardedURILen {
 			s.logger(r, "Root", "none", "Rejecting request").
 				WithField("path_length", n).
 				Warn("Rejecting request whose path is too long")
@@ -1028,10 +1040,12 @@ func cookieNames(r *http.Request) []string {
 	return names
 }
 
-// maxLoggedURILen bounds how much of a value taken from the request, such as
-// the forwarded URI, a log field holds, so that no log line grows with the
-// request: Go's HTTP server accepts up to 1 MiB of headers by default. A
-// callback URI, credentials and all, is well within it.
+// maxLoggedURILen bounds how much of a value taken from the request the fields
+// s.logger sets hold, the forwarded URI, method, proto, host and source IP,
+// and so do the path and decoded_path fields RootHandler adds, so that those
+// do not grow with the request's headers. Fields that other handlers add from
+// the request, such as state or received_redirect, are not bounded here. A
+// callback URI, credentials and all, is well within the bound.
 const maxLoggedURILen = 2048
 
 // truncateForLog cuts s to at most maxLoggedURILen bytes, at a rune boundary,

@@ -41,6 +41,16 @@ func initConfigs(args []string) (*tfa.Config, *logrus.Logger) {
 // timeouts a single stalled client holds a goroutine and its connection
 // forever, which is a free denial of service against the gateway that fronts
 // every protected service.
+//
+// The request headers are bounded too. Traefik forwards every header of the
+// client's request, and X-Forwarded-Uri is the client's URI, so all of them
+// are the client's to choose, and Go's default limit is 1 MiB. Each rule is
+// matched once for every reading of the path the gateway checks, so under a
+// HeaderRegexp rule a header of that size is scanned again and again, for
+// seconds of work per request. 64 KiB leaves room for large cookies. Past it,
+// give or take the few KiB of slack Go allows, Go answers 431, which Traefik
+// hands back to the client instead of passing the request on, so the limit
+// fails closed.
 func newHTTPServer(cfg *tfa.Config, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Port),
@@ -49,6 +59,7 @@ func newHTTPServer(cfg *tfa.Config, handler http.Handler) *http.Server {
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 }
 
