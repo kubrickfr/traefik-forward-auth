@@ -25,8 +25,16 @@ services:
       # The Secure cookies and their __Host- prefix need HTTPS; see
       # INSECURE_COOKIE below for what plain http would cost.
       - --entrypoints.websecure.http.tls=true
-      # Do not add --entrypoints.*.forwardedHeaders.insecure: clients could
-      # then send their own X-Forwarded-Uri and X-Forwarded-Host.
+      # Drop aliases of the headers traefik manages, such as X_Forwarded_User
+      # or X.Forwarded.User for X-Forwarded-User, which CGI, PHP, WSGI and Rack
+      # backends read as the real one. Needs a traefik release that has the
+      # option, as 3.7.14 does. web only redirects, but setting it there too
+      # keeps traefik from warning.
+      - --entrypoints.web.http.aliasHeadersStrategy=delete
+      - --entrypoints.websecure.http.aliasHeadersStrategy=delete
+      # Do not add --entrypoints.*.forwardedHeaders.insecure: it lets clients
+      # set the X-Forwarded-* headers the applications see and, together with
+      # trustForwardHeader, those traefik-forward-auth checks.
     ports:
       - "80:80"
       - "443:443"
@@ -79,7 +87,8 @@ services:
       # Every header the service sets ("headers", X-Forwarded-User by default)
       # must be listed here, or clients can send their own.
       - traefik.http.middlewares.forward-auth.forwardauth.authResponseHeaders=X-Forwarded-User
-      # Must stay false, its default, for the same reason as forwardedHeaders.
+      # Must be false; set it explicitly, as traefik treats it unset
+      # differently, and warns.
       - traefik.http.middlewares.forward-auth.forwardauth.trustForwardHeader=false
     networks:
       - apps

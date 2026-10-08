@@ -109,6 +109,7 @@ services:
       - --providers.docker.exposedByDefault=false
       - --entrypoints.websecure.address=:443
       - --entrypoints.websecure.http.tls=true
+      - --entrypoints.websecure.http.aliasHeadersStrategy=delete
     ports:
       - "443:443"
     volumes:
@@ -131,6 +132,7 @@ services:
       - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
       - "traefik.http.middlewares.traefik-forward-auth.forwardauth.address=http://traefik-forward-auth:4181"
       - "traefik.http.middlewares.traefik-forward-auth.forwardauth.authResponseHeaders=X-Forwarded-User"
+      - "traefik.http.middlewares.traefik-forward-auth.forwardauth.trustForwardHeader=false"
     networks: [apps]
 
 networks:
@@ -251,12 +253,17 @@ rules:
 
 From an earlier version of this fork:
 
-- **Every user is logged out once** on HTTPS hosts that no cookie domain matches: the auth cookie there is now named with the `__Host-` prefix (`__Host-_forward_auth` by default, see [Cookies](#cookies)), so the cookie browsers hold is no longer read. A login in progress across the upgrade fails once at the callback, for the same reason.
-- **Scripted clients** that send the auth cookie by name, for instance with a token from the `sign` command, must use the prefixed name, `__Host-<cookie-name>`, on those hosts. Clients that store and replay the cookies they are given need no change.
+- **Every user is logged out once** wherever no cookie domain matches and `insecure-cookie` is off: the auth cookie there is now named with the `__Host-` prefix (`__Host-_forward_auth` by default, see [Cookies](#cookies)), so the cookie browsers hold is no longer read.
+- **Every login in progress across the upgrade fails once** at the callback, on every host, auth host mode included, as the state and CSRF cookie of a login changed format. The next request starts a fresh one.
+- **Scripted clients** that send the auth cookie by name, for instance with a token from the `sign` command, must use the prefixed name, `__Host-<cookie-name>`, wherever the prefix applies. Clients that store and replay the cookies they are given need no change.
 - **Logout also clears the cookies older versions set**, under the plain name, host-only or scoped to the request host, so that nobody stays logged in through a leftover cookie.
 - **Some settings now stop the service at startup:** a `secret` shorter than 32 bytes, and a `cookie-name` or `csrf-cookie-name` starting with `__Host-` or `__Secure-`. A `rules.<name>:` or `headers.<name>:` entry with nothing under it, which used to crash the service, is now refused with an error naming it, e.g. `rule "default" has no settings`, and so is a `callback-path` of `/healthz`.
 - **The built-in `callback` and `health` rules now have priority 1048576**, so they win on the callback path and on a direct `/healthz` probe over any rule that does not set a higher priority. If one of your rules was meant to handle your `callback-path` or a direct `/healthz`, give it a priority above 1048576.
 - **PKCE is sent by default.** If logins start failing at the token exchange, see [PKCE and nonce](#pkce-and-nonce).
+- **The OIDC nonce is required.** An OIDC provider that drops it from its ID tokens fails every login with a `401`, see [PKCE and nonce](#pkce-and-nonce).
+- **Provider endpoints that redirect now fail the callback** with a `503`: the token and user info requests no longer follow redirects, so point the provider settings at the final URLs.
+- **More requests are refused with a `400`**, by the [path checks](#path-rules-and-backend-normalisation): among them requests under `Path` or `PathPrefix` rules written with capitals, `;jsessionid=` segments under `allow` rules, and paths carrying an encoded `?` or `#`. Requests whose headers exceed about 64 KiB are answered `431`.
+- **The `redirect` of the `login` and `logout` actions is confined to the request origin**: an absolute path, or an absolute URL with the same scheme and host; anything else is answered `400`.
 
 ### Command-line Args
 
@@ -343,7 +350,7 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
 - `csrf-cookie-name`
 
-   Set the name of the temporary CSRF cookies set during authentication. Each login in progress gets its own, named `<csrf-cookie-name>_` followed by 6 characters, with the `__Host-` prefix on HTTPS outside auth host mode, see [Cookies](#cookies). Names starting with `__Host-` or `__Secure-` are rejected as for `cookie-name`.
+   Set the name of the temporary CSRF cookies set during authentication. Each login in progress gets its own, named `<csrf-cookie-name>_` followed by 6 characters, with the `__Host-` prefix outside auth host mode unless `insecure-cookie` is set, see [Cookies](#cookies). Names starting with `__Host-` or `__Secure-` are rejected as for `cookie-name`.
 
    Default: `_forward_auth_csrf`
 
@@ -399,15 +406,15 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
    - `<name>` can be any string and is only used to group rules together
    - `<param>` can be:
-       - `action` - supported values:
-           - `auth` (default) - require authentication, redirecting to the provider to log in if needed
+       - `action` - required, a rule without one stops the service at startup. Supported values:
+           - `auth` - require authentication, redirecting to the provider to log in if needed
            - `auth-no-redirect` - require authentication, but respond `401` instead of redirecting
            - `soft-auth` - pass the `headers` of a logged-in user who passes `auth-rule`, and let any other request through with those headers blanked
            - `allow` - let every request through, without a login and without evaluating `auth-rule`
            - `login` - start a login, see [Logging in](#logging-in)
            - `logout` - clear the auth cookie, see [Logging Out](#logging-out)
            - `callback` - handle the provider's callback, which the built-in `callback` rule already does on `callback-path`
-       - `route-rule` - a rule to match a request, this uses traefik's v3 rule syntax, documented at https://doc.traefik.io/traefik/routing/routers/#rule, supported values are summarised here:
+       - `route-rule` - a rule to match a request, this uses traefik's v3 rule syntax, documented at https://doc.traefik.io/traefik/reference/routing-configuration/http/routing/rules-and-priority/, supported values are summarised here:
            - ``Header(`key`, `value`)``
            - ``HeaderRegexp(`key`, `regexp`)``
            - ``Host(`example.com`)``
@@ -448,7 +455,7 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
    Note: the callback path is served by the built-in `callback` rule whatever your rules match, unless one of them sets a priority above 1048576 or you override `rules.callback` itself.
 
-   <a id="path-rules-and-backend-normalisation"></a>**Path rules and backend normalisation.** Traefik only cleans up the literal `/../` form of a path, while backends decode and normalise paths in many more ways, so a path that a backend reads differently could match an `allow` rule here and reach something an `auth` rule protects there. Before any rule runs, the service therefore answers `400` to:
+   <a id="path-rules-and-backend-normalisation"></a>**Path rules and backend normalisation.** Recent traefik releases resolve dot segments, percent-encoded dots included, and merge runs of slashes before forwarding a request, but leave encoded separators (`%2F`, `%5C`), double encoding, `;` path parameters and letter case alone, while backends decode and normalise paths in all of those ways, so a path that a backend reads differently could match an `allow` rule here and reach something an `auth` rule protects there. Before any rule runs, the service therefore answers `400` to:
 
    - any path with a `.` or `..` segment, in any encoding (`%2e%2e`, `%252e.`, `..;` and so on);
    - any path that a backend might read under a different rule than the one it selects here: through encoded separators (`%2F`, `%5C`), `;` path parameters, merged slashes, truncation at a decoded `?`, `#` or NUL, double encoding, or ASCII case;
@@ -456,11 +463,11 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 
    Requests whose headers add up to more than about 64 KiB, cookies included, are answered `431` before any of this, and traefik hands that back to the client.
 
-   Some refusals are deliberate false positives, as the service cannot tell which readings a given backend uses: `//public/x` even with an `allow` rule on ``PathPrefix(`/public`)``, as merging its slashes moves it under that rule; `/login;jsessionid=ABC` even with an `allow` rule on ``Path(`/login`)``, as cutting its parameter gives `/login` (Java applications behind an `allow` rule should track sessions with cookies only); and `/img/a%3Fb.png` or `/img/C%23.png` even with an `allow` rule on a `.png` suffix, as a backend could read them as `/img/a` and `/img/C`. Out of scope are overlong UTF-8, Unicode normalisation and case folding beyond ASCII, and the trailing-whitespace trimming of Windows-style backends.
+   Some refusals are deliberate false positives, as the service cannot tell which readings a given backend uses: `/%2Fpublic/x` even with an `allow` rule on ``PathPrefix(`/public`)``, as decoding it and merging its slashes moves it under that rule (behind traefik's default sanitizer, `//public/x` itself arrives merged, as `/public/x`); `/PUBLIC/x` under that same rule, as its lowercase reading moves it there too; `/login;jsessionid=ABC` even with an `allow` rule on ``Path(`/login`)``, as cutting its parameter gives `/login` (Java applications behind an `allow` rule should track sessions with cookies only); and `/img/a%3Fb.png` or `/img/C%23.png` even with an `allow` rule on a `.png` suffix, as a backend could read them as `/img/a` and `/img/C`. Out of scope are overlong UTF-8, Unicode normalisation and case folding beyond ASCII, and the trailing-whitespace trimming of Windows-style backends.
 
    Because the lowercase reading of the path is one of those checked, for the sake of case-insensitive backends such as ASP.NET Core and IIS, a `Path` or `PathPrefix` rule written with capitals refuses its own requests: with an `allow` rule on ``PathPrefix(`/Account/Login`)``, a request for `/Account/Login` gets a `400`, as its lowercase reading `/account/login` falls to another rule, which the service cannot tell apart from a bypass. Write such rules case-insensitively instead, e.g. ``PathRegexp(`(?i)^/account/login`)``, which works on case-sensitive and case-insensitive backends alike.
 
-   Do not make an `allow` rule depend on `Query` or `QueryRegexp`. The service evaluates the query it was forwarded, but a backend that decodes the path and parses it again can find a query the service never saw, as in `/public/report%3Fadmin=1`, so a query condition on an `allow` rule is not something it can enforce. Query matchers remain fine in `auth` rules, where a mismatch only makes the service stricter.
+   Do not make an `allow` rule depend on `Query` or `QueryRegexp`. The service evaluates the query it was forwarded, but a backend that decodes the path and parses it again can find a query the service never saw, as in `/public/report%3Fadmin=1`, so a query condition on an `allow` rule is not something it can enforce. Query matchers remain safe in `auth` rules only where a request that fails them falls to a rule at least as strict, such as the default `auth` rule: a query condition narrowing an `auth` rule placed over a `soft-auth` or `allow` rule can be sidestepped the same way, with `/report%3Fadmin=1` reaching a backend that parses the path again.
 
    No gateway can enumerate every backend's normalisation, so keep `auth` as the default rule, make `allow` rules narrow and exact (``Path(`/healthz`)`` rather than ``PathPrefix(`/`)``), and never place an `allow` rule broader than an `auth` rule under it, such as an `allow` on ``PathPrefix(`/api`)`` over an `auth` on ``PathPrefix(`/api/admin`)``.
 
@@ -487,7 +494,7 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
       - `name` - Name of the header to pass on.
       - `source` - Dot notation path of userinfo values to source the header value from.
 
-   Every header named here must also be listed in the forward-auth middleware's `authResponseHeaders`, or clients can send it themselves, see [Deployment requirements](#deployment-requirements).
+   Every header named here must also be listed in the forward-auth middleware's `authResponseHeaders`, or clients can send it themselves, see [Deployment requirements](#deployment-requirements). Defining any entry replaces the default `X-Forwarded-User` one, so keep `authResponseHeaders` in step with the entries you define.
 
    Default: `headers.default.name: X-Forwarded-User`, `headers.default.source: email`
 
@@ -526,9 +533,10 @@ Lists, such as `cookie-domains` or `info-fields`, are comma separated in environ
 This service makes every decision from the `X-Forwarded-*` headers of the requests it receives, and trusts them absolutely: they tell it which host, path, method and client address to check. That is only safe while those headers come from traefik's forward-auth middleware and from nothing else:
 
 - **Only traefik may reach the service.** Do not publish its port, and keep it on a network that only traefik shares, as the [examples](#advanced) do. Whoever can send it requests directly can claim any host, path or client address.
-- **Traefik must not pass on forwarded headers from clients.** Leave `forwardedHeaders.insecure` off on the entrypoints, and `trustForwardHeader` off on the forward-auth middleware; both are off by default. Otherwise a client can send its own `X-Forwarded-Uri` or `X-Forwarded-Host` and have its request checked against the rules of a path or host it is not asking for.
+- **Traefik must not pass on forwarded headers from clients.** Leave `forwardedHeaders.insecure` off on the entrypoints, and set `trustForwardHeader=false` explicitly on the forward-auth middleware, as the examples do: traefik treats it unset differently, and warns about it. `forwardedHeaders.insecure` lets clients set the `X-Forwarded-*` headers the applications see and, together with `trustForwardHeader`, those this service checks, so a client could send its own `X-Forwarded-Uri` or `X-Forwarded-Host` and have its request checked against the rules of a path or host it is not asking for.
 - **Behind a load balancer that terminates TLS, and only there, trust that load balancer.** With `trustForwardHeader` off, traefik derives `X-Forwarded-Proto` from its own connection, which is plain http there, so the service sends the provider `http://` redirect URIs, which do not match the registered ones, and warns at every login that it sets `Secure` cookies on a request not received via https; do not answer that with `insecure-cookie`. Such a deployment must set `trustForwardHeader=true` on the middleware and restrict the entrypoint's `forwardedHeaders.trustedIPs` to the load balancer's addresses (e.g. `--entrypoints.web.forwardedHeaders.trustedIPs=10.0.1.0/24`), never `forwardedHeaders.insecure`, so that only the load balancer can supply `X-Forwarded-*`. Traefik then passes on every forwarded header the load balancer sends, `X-Forwarded-Uri`, `X-Forwarded-Host` and `X-Forwarded-Method` included, so the load balancer must drop any that clients send and set `X-Forwarded-Proto` itself. `trusted-ip-addresses` still sees the load balancer as the right-most `X-Forwarded-For` entry. Every other deployment keeps both settings off.
 - **List every header of `headers` in the middleware's `authResponseHeaders`.** Traefik then drops the client's copy of each and passes on the value this service returned. A header missing from that list reaches the backend exactly as the client sent it. With `soft-auth`, which lets unauthenticated requests through, anyone can then pass as anyone with a single `X-Forwarded-User: admin@example.com`; with `auth`, any logged-in user can pass as another.
+- **Drop aliases of those headers at the entrypoint.** Traefik strips only the exact names listed in `authResponseHeaders`, so a client's `X_Forwarded_User` or `X.Forwarded.User` reaches the backend, and backends that derive variable names from header names (CGI, PHP, WSGI, Rack) read either one as `HTTP_X_FORWARDED_USER`, the variable they use for `X-Forwarded-User`. On traefik releases that have it, set `--entrypoints.<name>.http.aliasHeadersStrategy=delete` (or `reject`) on every entrypoint carrying the middleware, as the examples do; traefik warns when it is left unset.
 - **`trusted-ip-addresses` checks the right-most `X-Forwarded-For` entry**, which the middleware sets to the address of traefik's direct peer. If traefik sits behind another proxy or load balancer, that peer is the proxy, so trusting its address trusts every client behind it. Trusted requests are let through without a login, skip `auth-rule`, and get none of the `headers`.
 
 ### Forwarded Headers
@@ -549,22 +557,19 @@ Authentication can be applied in a variety of ways, either globally across all r
 
 #### Global Authentication
 
-This can be achieved by enabling forward authentication for an entire entrypoint, for example, with http only:
+This can be achieved by enabling forward authentication for an entire entrypoint, for example:
 
 ```ini
---entryPoints.http.address=:80
---entrypoints.http.http.middlewares=traefik-forward-auth # "default-traefik-forward-auth" on kubernetes
+--entryPoints.web.address=:80
+--entryPoints.web.http.redirections.entryPoint.to=websecure
+--entryPoints.web.http.redirections.entryPoint.scheme=https
+--entryPoints.websecure.address=:443
+--entryPoints.websecure.http.tls=true
+--entryPoints.websecure.http.aliasHeadersStrategy=delete
+--entrypoints.websecure.http.middlewares=traefik-forward-auth # "default-traefik-forward-auth" on kubernetes
 ```
 
-Or https:
-
-```ini
---entryPoints.http.address=:80
---entryPoints.http.http.redirections.entryPoint.to=https
---entryPoints.http.http.redirections.entryPoint.scheme=https
---entryPoints.https.address=:443
---entrypoints.https.http.middlewares=traefik-forward-auth # "default-traefik-forward-auth" on kubernetes
-```
+Do not put the middleware on a plain-http entrypoint: browsers do not store `Secure` cookies set over plain http, so logins there fail at the callback (see `insecure-cookie`).
 
 Note: Traefik prepends the namespace to the name of middleware defined via a kubernetes resource. This is handled automatically when referencing the middleware from another resource in the same namespace (so the namespace does not need to be prepended when referenced). However the full name, including the namespace, must be used when referenced from static configuration (e.g. command arguments or config file), hence you must prepend the namespace to your traefik-forward-auth middleware reference, as shown in the comments above (e.g. `default-traefik-forward-auth` if your middleware is named `traefik-forward-auth` and is defined in the `default` namespace).
 
@@ -581,7 +586,7 @@ metadata:
     app: whoami
 spec:
   entryPoints:
-    - http
+    - websecure
   routes:
   - match: Host(`whoami.example.com`)
     kind: Rule
@@ -602,6 +607,7 @@ You can apply labels to selected containers:
 whoami:
   image: traefik/whoami
   labels:
+    - "traefik.enable=true"
     - "traefik.http.routers.whoami.rule=Host(`whoami.example.com`)"
     - "traefik.http.routers.whoami.middlewares=traefik-forward-auth"
 ```
