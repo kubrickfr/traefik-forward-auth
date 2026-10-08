@@ -70,7 +70,7 @@ func TestGoogleGetLoginURL(t *testing.T) {
 	}
 
 	// Check url
-	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", true))
 	assert.Nil(err)
 	assert.Equal("https", uri.Scheme)
 	assert.Equal("google.com", uri.Host)
@@ -87,6 +87,13 @@ func TestGoogleGetLoginURL(t *testing.T) {
 		"state":         []string{"state"},
 	}
 	assert.Equal(expectedQs, qs)
+
+	// Without allowPrompt, as when the callback retries a login that failed
+	// with login_required, the prompt is left out
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", false))
+	assert.Nil(err)
+	delete(expectedQs, "prompt")
+	assert.Equal(expectedQs, uri.Query())
 }
 
 func TestGoogleExchangeCode(t *testing.T) {

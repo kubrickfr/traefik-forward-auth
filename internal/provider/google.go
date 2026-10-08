@@ -53,13 +53,16 @@ func (g *Google) Setup() error {
 	return nil
 }
 
-// GetLoginURL provides the login url for the given redirect uri and state
-func (g *Google) GetLoginURL(redirectURI, state string, forcePrompt bool) string {
+// GetLoginURL provides the login url for the given redirect uri and state.
+// The configured prompt is only sent when allowPrompt is set: the callback
+// retries a login that failed with login_required and the like without it,
+// and sending it regardless would fail the retry the same way, in a loop.
+func (g *Google) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
 	q := url.Values{}
 	q.Set("client_id", g.ClientID)
 	q.Set("response_type", "code")
 	q.Set("scope", g.Scope)
-	if g.Prompt != "" {
+	if g.Prompt != "" && allowPrompt {
 		q.Set("prompt", g.Prompt)
 	}
 	q.Set("redirect_uri", redirectURI)

@@ -932,6 +932,45 @@ func TestServerAuthCallbackCookieFailure(t *testing.T) {
 		"the handler should return after the error, not carry on as if it had succeeded")
 }
 
+func TestServerAuthCallbackRetriesWithoutPrompt(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	initTestConfig()
+	config.Providers.Google.Prompt = "none"
+
+	// The first redirect to the provider carries the configured prompt
+	req := newHTTPRequest("GET", "https://app.example.com/foo")
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(303, res.StatusCode, "unauthenticated request should be redirected")
+	fwd := lo.Must(res.Location())
+	assert.Equal("none", fwd.Query().Get("prompt"), "the first login should carry the configured prompt")
+
+	// A provider that cannot satisfy it answers login_required, and the
+	// callback starts over without the prompt, which would otherwise fail the
+	// same way, in a loop
+	req, c := newCallbackRequest("https://app.example.com/_oauth", "12345678901234567890123456789012", "https://app.example.com/foo")
+	req.URL.RawQuery += "&error=login_required"
+	req.Header.Set("X-Forwarded-Uri", req.URL.RequestURI())
+	res, _ = doHttpRequest(req, c)
+	require.Equal(303, res.StatusCode, "the callback should redirect to the provider again")
+
+	fwd = lo.Must(res.Location())
+	assert.Equal("accounts.google.com", fwd.Host, "the callback should redirect to the provider again")
+	assert.NotContains(fwd.Query(), "prompt", "the retry should not carry the prompt")
+	parts := strings.SplitN(fwd.Query().Get("state"), ":", 3)
+	require.Len(parts, 3)
+	assert.Equal("https://app.example.com/foo", parts[2], "the retry should return to the same url")
+
+	// The retry is a login flow of its own, with a csrf cookie of its own
+	cleared, set := splitCSRFCookies(req, res)
+	assert.Equal([]string{c.Name}, lo.Map(cleared, func(rc *http.Cookie, _ int) string { return rc.Name }),
+		"the csrf cookie of the failed flow should be cleared")
+	require.Len(set, 1, "the retry should set a csrf cookie")
+	assert.NotEqual(c.Value, set[0].Value, "the retry should have a fresh nonce")
+	assert.True(strings.HasPrefix(fwd.Query().Get("state"), stateToken(set[0].Value)+":"),
+		"the state of the retry should match its csrf cookie")
+}
+
 func TestServerLogout(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
