@@ -68,9 +68,9 @@ func ValidateRedirect(r *http.Request, redirect string) (*url.URL, error) {
 
 	// If we're using an auth domain?
 	if use, base, _ := useAuthDomain(r); use {
-		// If we are using an auth domain, they redirect must share a common
-		// suffix with the requested redirect
-		if !strings.HasSuffix(redirectURL.Host, base) {
+		// If we are using an auth domain, the redirect must be the cookie domain
+		// itself or one of its subdomains
+		if !CookieDomainMatch(base, redirectURL.Host) {
 			return nil, errors.New("redirect host does not match any expected hosts (should match cookie domain when using auth host)")
 		}
 	} else {
@@ -145,6 +145,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  expires,
 	}, nil
 }
@@ -158,6 +159,7 @@ func ClearCookie(r *http.Request) *http.Cookie {
 		Domain:   cookieDomain(r.Host),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
 }
@@ -166,9 +168,11 @@ func buildCSRFCookieName(nonce string) string {
 	return config.CSRFCookieName + "_" + nonce[:6]
 }
 
-// isCSRFCookie reports whether a cookie name is one built by buildCSRFCookieName
+// isCSRFCookie reports whether the given cookie name is one that
+// buildCSRFCookieName could have produced
 func isCSRFCookie(name string) bool {
-	return strings.HasPrefix(name, config.CSRFCookieName+"_")
+	prefix := config.CSRFCookieName + "_"
+	return strings.HasPrefix(name, prefix) && len(name) == len(prefix)+6
 }
 
 // MakeCSRFCookie makes a csrf cookie (used during login only)
@@ -176,6 +180,10 @@ func isCSRFCookie(name string) bool {
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
 // That's because some CSRF cookies may belong to auth flows that don't complete
 // and thus may not get cleared by ClearCookie.
+//
+// Note also, SameSite has to stay "lax": the provider sends the user back to
+// the callback path with a top level cross-site GET, and the cookie has to be
+// sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
 		Name:     buildCSRFCookieName(nonce),
@@ -184,6 +192,7 @@ func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * 1),
 	}
 }
@@ -197,6 +206,7 @@ func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
 		Domain:   csrfCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
+		SameSite: http.SameSiteLaxMode,
 		Expires:  time.Now().Local().Add(time.Hour * -1),
 	}
 }
@@ -254,8 +264,16 @@ func Nonce() (error, string) {
 }
 
 // Cookie domain
+//
+// Returns an empty string when no configured cookie domain matches, so that
+// the cookie is left host-only. Setting Domain to the bare request host
+// instead would turn it into a domain cookie, sent to every subdomain of the
+// requested host as well.
 func cookieDomain(requestHost string) string {
-	_, domain := config.matchCookieDomains(requestHost)
+	match, domain := config.matchCookieDomains(requestHost)
+	if !match {
+		return ""
+	}
 	return domain
 }
 

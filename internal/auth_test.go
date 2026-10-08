@@ -131,6 +131,14 @@ func TestAuthValidateRedirect(t *testing.T) {
 	}
 
 	_, err = ValidateRedirect(
+		newRedirectRequest("http://app.example.com/_oauth?state=123"),
+		"http://evilexample.com/profile",
+	)
+	if assert.Error(err) {
+		assert.Equal(errStr, err.Error(), "Should not allow redirect to domain merely ending with the cookie domain")
+	}
+
+	_, err = ValidateRedirect(
 		newRedirectRequest("http://auth.example.com/_oauth?state=123"),
 		"http://app.example.com/profile",
 	)
@@ -223,11 +231,19 @@ func TestAuthMakeCookie(t *testing.T) {
 	_, err = token.VerifyToken(c.Value, config.secretBytes)
 	assert.Nil(err, "should generate valid cookie")
 	assert.Equal("/", c.Path)
-	assert.Equal("app.example.com", c.Domain)
+	assert.Equal("", c.Domain, "cookie should be host-only when no cookie domain matches")
 	assert.True(c.Secure)
+	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 
 	expires := time.Now().Local().Add(config.lifetimeDuration)
 	assert.WithinDuration(expires, c.Expires, 10*time.Second)
+
+	// With a matching cookie domain
+	config.CookieDomains = []CookieDomain{"example.com"}
+	c, err = MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal("example.com", c.Domain, "cookie should be scoped to the matching cookie domain")
+	config.CookieDomains = nil
 
 	config.CookieName = "testname"
 	config.InsecureCookie = true
@@ -248,6 +264,9 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	c := MakeCSRFCookie(r, "12345678901234567890123456789012")
 	assert.Equal("_forward_auth_csrf_123456", c.Name)
 	assert.Equal("app.example.com", c.Domain)
+	// Must stay "lax" so that the cookie survives the cross-site redirect back
+	// from the provider
+	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 
 	// With cookie domain but no auth url
 	config.CookieDomains = []CookieDomain{"example.com"}
@@ -271,9 +290,35 @@ func TestAuthClearCSRFCookie(t *testing.T) {
 
 	c := ClearCSRFCookie(r, &http.Cookie{Name: "someCsrfCookie"})
 	assert.Equal("someCsrfCookie", c.Name)
+	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 	if c.Value != "" {
 		t.Error("ClearCSRFCookie should create cookie with empty value")
 	}
+}
+
+func TestAuthClearCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	r, _ := http.NewRequest("GET", "http://app.example.com", nil)
+	r.Header.Add("X-Forwarded-Host", "app.example.com")
+
+	c := ClearCookie(r)
+	assert.Equal("_forward_auth", c.Name)
+	assert.Equal("", c.Value)
+	assert.Equal("/", c.Path)
+	assert.Equal(http.SameSiteLaxMode, c.SameSite)
+	assert.True(c.Expires.Before(time.Now()), "cleared cookie should have expired")
+
+	// Clearing must use the same scope as MakeCookie, or it clears nothing
+	made, err := MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal(made.Domain, c.Domain)
+
+	config.CookieDomains = []CookieDomain{"example.com"}
+	made, err = MakeCookie(r, "test@example.com")
+	assert.NoError(err)
+	assert.Equal(made.Domain, ClearCookie(r).Domain)
 }
 
 func TestAuthValidateCSRFCookie(t *testing.T) {

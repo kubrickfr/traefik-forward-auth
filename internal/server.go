@@ -217,11 +217,6 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 			return
 		}
 
-		// Check that the token has expected fields
-		for _, field := range config.InfoFields {
-			token.GetPathStr(userinfo, field)
-		}
-
 		// Validate user
 		valid := authPred(userinfo)
 		if !valid {

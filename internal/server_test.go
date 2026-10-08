@@ -327,6 +327,21 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	assert.True(cleared, "auth mode clears the in-flight CSRF cookie; this is what auth-no-redirect avoids")
 }
 
+func TestServerAuthHandlerMissingInfoField(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["default"].AuthRule = "Regexp(`email`, `^.+@example.com$`)"
+
+	// A token issued before a field was added to "info-fields" does not carry
+	// it - the auth rule referencing it must fail closed
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	c, err := MakeCookie(req, m{"name": "test"})
+	assert.NoError(err)
+
+	res, _ := doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode, "token missing a referenced field should not be authorised")
+}
+
 func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
@@ -420,6 +435,42 @@ func TestServerAuthHandlerTrustedIP_invalidAddress(t *testing.T) {
 
 	res, _ := doHttpRequest(req, nil)
 	assert.Equal(307, res.StatusCode, "invalid ip should not be allowed")
+}
+
+func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Once the purge threshold is passed, only cookies named like our own CSRF
+	// cookies should be cleared, not unrelated cookies that happen to contain
+	// the configured name, nor ones that merely share its prefix
+	req := newHTTPRequest("GET", "http://example.com/foo")
+	stale := make([]*http.Cookie, maxCSRFCookies+1)
+	for i := range stale {
+		nonce := fmt.Sprintf("%06d%026d", i, 0)
+		stale[i] = &http.Cookie{Name: buildCSRFCookieName(nonce), Value: "stale"}
+		req.AddCookie(stale[i])
+	}
+	foreign := []*http.Cookie{
+		{Name: "third_party" + config.CSRFCookieName, Value: "keep"},
+		{Name: config.CSRFCookieName + "_session", Value: "keep"},
+	}
+	for _, c := range foreign {
+		req.AddCookie(c)
+	}
+
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "request without auth cookie should be redirected")
+
+	cleared, _ := splitCSRFCookies(res)
+	clearedNames := lo.Map(cleared, func(c *http.Cookie, _ int) string { return c.Name })
+	for _, c := range stale {
+		assert.Contains(clearedNames, c.Name, "stale csrf cookie should be cleared")
+	}
+	touched := lo.Map(res.Cookies(), func(c *http.Cookie, _ int) string { return c.Name })
+	for _, c := range foreign {
+		assert.NotContains(touched, c.Name, "unrelated cookie should not be touched")
+	}
 }
 
 func TestServerAuthCallback(t *testing.T) {
