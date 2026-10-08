@@ -425,7 +425,8 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 }
 
 // maxCSRFCookies is the number of CSRF cookies a request may already carry
-// before authRedirect purges them all.
+// before authRedirect clears the oldest of them, keeping the newest
+// maxCSRFCookies.
 //
 // Each auth flow gets its own uniquely named CSRF cookie, so that concurrent
 // flows (e.g. several tabs) do not clobber each other's. Flows that never
@@ -433,6 +434,14 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 // full 1h lifetime though, and enough of them make the Cookie header too large
 // for the servers it is sent to. The threshold bounds that accumulation while
 // still permitting a reasonable number of concurrent logins.
+//
+// The oldest come first in the Cookie header, as returned by r.Cookies():
+// RFC 6265 section 5.4 recommends that user agents list cookies with paths of
+// equal length by creation time, earliest first, as browsers do, and CSRF
+// cookies all have Path=/.
+// Keeping the newest lets a login in flight in another tab survive a
+// background request that crosses the threshold: its cookie outlives
+// maxCSRFCookies flows started after it, and only the next one evicts it.
 const maxCSRFCookies = 5
 
 func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *http.Request, p provider.Provider, returnUrl string, allowPrompt bool) {
@@ -444,15 +453,18 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 		return
 	}
 
-	// Purge accumulated CSRF cookies once past the threshold
+	// Past the threshold, purge the oldest CSRF cookies, keeping the newest
 	csrfCookies := lo.Filter(r.Cookies(), func(c *http.Cookie, _ int) bool {
 		return isCSRFCookie(r, c.Name)
 	})
-	if len(csrfCookies) > maxCSRFCookies {
-		for _, v := range csrfCookies {
+	if excess := len(csrfCookies) - maxCSRFCookies; excess > 0 {
+		for _, v := range csrfCookies[:excess] {
 			http.SetCookie(w, ClearCSRFCookie(r, v))
 		}
-		logger.WithField("count", len(csrfCookies)).Debug("Purged accumulated CSRF cookies")
+		logger.WithFields(logrus.Fields{
+			"count":  len(csrfCookies),
+			"purged": excess,
+		}).Debug("Purged the oldest CSRF cookies")
 	}
 
 	// Set the CSRF cookie

@@ -190,16 +190,25 @@ func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
 	assert.Len(cleared, 0, "csrf cookies should not be purged at the threshold")
 	assert.Len(set, 1, "a new csrf cookie should be set")
 
-	// Past the threshold, every csrf cookie should be cleared, and only those
+	// Past the threshold, only the oldest csrf cookies, the first ones in the
+	// Cookie header, should be cleared, the newest maxCSRFCookies kept, and
+	// nothing else touched
 	req = newHTTPRequest("GET", "http://example.com/foo")
-	addCSRFCookies(req, maxCSRFCookies+1)
+	addCSRFCookies(req, maxCSRFCookies+2)
 	req.AddCookie(&http.Cookie{Name: "unrelated", Value: "1"})
 	req.AddCookie(&http.Cookie{Name: "x" + config.CSRFCookieName + "_stale", Value: "1"})
 	res, _ = doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
+	names := func(cs []*http.Cookie) []string {
+		return lo.Map(cs, func(c *http.Cookie, _ int) string { return c.Name })
+	}
+	sent := lo.Filter(req.Cookies(), func(c *http.Cookie, _ int) bool { return isCSRFCookie(req, c.Name) })
 	cleared, set = splitCSRFCookies(req, res)
-	assert.Len(cleared, maxCSRFCookies+1, "all csrf cookies should be purged past the threshold")
+	assert.Equal(names(sent[:2]), names(cleared), "the two oldest csrf cookies should be purged past the threshold")
+	for _, name := range names(sent[2:]) {
+		assert.NotContains(names(res.Cookies()), name, "the newest csrf cookies should be kept")
+	}
 	assert.Len(set, 1, "a new csrf cookie should still be set")
 	assert.Len(res.Cookies(), len(cleared)+len(set), "only csrf cookies should be modified")
 
@@ -353,10 +362,11 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	}
 
 	// A background request hitting an "auth" route mid-login, once enough CSRF
-	// cookies of abandoned flows have accumulated, clears the CSRF cookie of the
-	// in-flight login (authRedirect purges every CSRF cookie past
-	// maxCSRFCookies). "auth-no-redirect" must never do that, or it would break
-	// an interactive login happening in another tab of the same browser.
+	// cookies of abandoned flows have accumulated since the login started,
+	// clears the CSRF cookie of the in-flight login (authRedirect purges the
+	// oldest CSRF cookies past maxCSRFCookies). "auth-no-redirect" must never
+	// do that, or it would break an interactive login happening in another tab
+	// of the same browser.
 	_, nonce := Nonce()
 	inFlight := MakeCSRFCookie(newHTTPRequest("GET", "http://example.com/"), nonce)
 
@@ -370,12 +380,14 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 			"auth-no-redirect must not touch CSRF cookies of an in-flight login")
 	}
 
-	// Contrast: the redirecting "auth" mode does clear it.
+	// Contrast: the redirecting "auth" mode does clear it, the oldest CSRF
+	// cookie once maxCSRFCookies more have accumulated after it.
 	config.Rules["api"].Action = "auth"
 
 	req = newHTTPRequest("GET", "http://example.com/api/v2/thing")
+	req.AddCookie(&http.Cookie{Name: inFlight.Name, Value: inFlight.Value})
 	addCSRFCookies(req, maxCSRFCookies)
-	res, _ = doHttpRequest(req, inFlight)
+	res, _ = doHttpRequest(req, nil)
 
 	assert.Equal(303, res.StatusCode, "auth mode should redirect")
 	var cleared bool
@@ -590,13 +602,9 @@ func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
 	// cookies should be cleared, not unrelated cookies that happen to contain
 	// the configured name, nor ones that merely share its prefix, nor ones
 	// planted under the name without the __Host- prefix
+	// The foreign cookies come first, so that counted as csrf cookies they
+	// would be the oldest, and cleared.
 	req := newHTTPRequest("GET", "http://example.com/foo")
-	stale := make([]*http.Cookie, maxCSRFCookies+1)
-	for i := range stale {
-		nonce := fmt.Sprintf("%06d%026d", i, 0)
-		stale[i] = &http.Cookie{Name: csrfCookieName(req, nonce), Value: "stale"}
-		req.AddCookie(stale[i])
-	}
 	foreign := []*http.Cookie{
 		{Name: "third_party" + config.CSRFCookieName, Value: "keep"},
 		{Name: config.CSRFCookieName + "_session", Value: "keep"},
@@ -605,15 +613,19 @@ func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
 	for _, c := range foreign {
 		req.AddCookie(c)
 	}
+	stale := make([]*http.Cookie, maxCSRFCookies+1)
+	for i := range stale {
+		nonce := fmt.Sprintf("%06d%026d", i, 0)
+		stale[i] = &http.Cookie{Name: csrfCookieName(req, nonce), Value: "stale"}
+		req.AddCookie(stale[i])
+	}
 
 	res, _ := doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
 	cleared, _ := splitCSRFCookies(req, res)
 	clearedNames := lo.Map(cleared, func(c *http.Cookie, _ int) string { return c.Name })
-	for _, c := range stale {
-		assert.Contains(clearedNames, c.Name, "stale csrf cookie should be cleared")
-	}
+	assert.Equal([]string{stale[0].Name}, clearedNames, "only the oldest csrf cookie should be cleared")
 	touched := lo.Map(res.Cookies(), func(c *http.Cookie, _ int) string { return c.Name })
 	for _, c := range foreign {
 		assert.NotContains(touched, c.Name, "unrelated cookie should not be touched")
