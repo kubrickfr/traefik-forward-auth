@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,11 +55,12 @@ func (s *OAuthServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// shortenClientTimeout swaps httpClient for one with a short timeout for the
-// duration of the test, so that a stalled provider fails fast
+// shortenClientTimeout swaps httpClient for one with a short timeout, and
+// otherwise the same behaviour, for the duration of the test, so that a
+// stalled provider fails fast
 func shortenClientTimeout(t *testing.T) {
 	original := httpClient
-	httpClient = &http.Client{Timeout: 100 * time.Millisecond}
+	httpClient = newHTTPClient(100 * time.Millisecond)
 	t.Cleanup(func() { httpClient = original })
 }
 
@@ -109,9 +111,12 @@ type providerFailure struct {
 	stalled bool
 }
 
+// providerCall makes one provider call against an endpoint served at u
+type providerCall func(t *testing.T, u *url.URL) error
+
 // assertCallFails runs call against each failure in turn, and checks that it
 // returns the expected error, and does so promptly
-func assertCallFails(t *testing.T, failures []providerFailure, call func(u *url.URL) error) {
+func assertCallFails(t *testing.T, failures []providerFailure, call providerCall) {
 	for _, f := range failures {
 		t.Run(f.name, func(t *testing.T) {
 			if f.stalled {
@@ -120,7 +125,7 @@ func assertCallFails(t *testing.T, failures []providerFailure, call func(u *url.
 			u := newProviderServer(t, f.handler)
 
 			start := time.Now()
-			err := call(u)
+			err := call(t, u)
 			elapsed := time.Since(start)
 
 			if assert.Error(t, err) {
@@ -130,6 +135,26 @@ func assertCallFails(t *testing.T, failures []providerFailure, call func(u *url.
 			assert.Less(t, elapsed, maxCallDuration, "call should not wait on the provider")
 		})
 	}
+}
+
+// assertRedirectNotFollowed serves call an endpoint that redirects with the
+// given status to a second server, and checks that call fails with wantErr
+// and that the second server receives nothing: no replayed POST body, and no
+// Referer carrying the original URL
+func assertRedirectNotFollowed(t *testing.T, code int, wantErr string, call providerCall) {
+	var hits atomic.Int32
+	target := newProviderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	})
+	u := newProviderServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.JoinPath("/elsewhere").String(), code)
+	})
+
+	err := call(t, u)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), wantErr)
+	}
+	assert.Zero(t, hits.Load(), "redirect target should receive no request")
 }
 
 // Tests

@@ -184,23 +184,11 @@ func TestGenericOAuthExchangeCodeFailures(t *testing.T) {
 			wantErr: "Client.Timeout exceeded",
 			stalled: true,
 		},
-	}, func(u *url.URL) error {
-		p := GenericOAuth{
-			AuthURL:      "https://provider.com/oauth2/auth",
-			TokenURL:     u.JoinPath("/token").String(),
-			UserURL:      "https://provider.com/oauth2/user",
-			ClientID:     "idtest",
-			ClientSecret: "sectest",
-		}
-		if err := p.Setup(); err != nil {
-			t.Fatal(err)
-		}
-		p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}, genericOAuthExchangeCode)
+}
 
-		token, err := p.ExchangeCode("http://example.com/_oauth", "code")
-		assert.Empty(t, token)
-		return err
-	})
+func TestGenericOAuthExchangeCodeDoesNotFollowRedirect(t *testing.T) {
+	assertRedirectNotFollowed(t, http.StatusTemporaryRedirect, "token endpoint returned HTTP 307", genericOAuthExchangeCode)
 }
 
 func TestGenericOAuthGetUserFailures(t *testing.T) {
@@ -221,21 +209,54 @@ func TestGenericOAuthGetUserFailures(t *testing.T) {
 			wantErr: "Client.Timeout exceeded",
 			stalled: true,
 		},
-	}, func(u *url.URL) error {
+	}, genericOAuthGetUser("header"))
+}
+
+func TestGenericOAuthGetUserDoesNotFollowRedirect(t *testing.T) {
+	// With the token in the query, following the redirect would send it to
+	// the target in the Referer header
+	assertRedirectNotFollowed(t, http.StatusFound, "user info endpoint returned HTTP 302", genericOAuthGetUser("query"))
+}
+
+// genericOAuthExchangeCode exchanges a code with a generic-oauth provider
+// whose token endpoint is served at u
+func genericOAuthExchangeCode(t *testing.T, u *url.URL) error {
+	p := GenericOAuth{
+		AuthURL:      "https://provider.com/oauth2/auth",
+		TokenURL:     u.JoinPath("/token").String(),
+		UserURL:      "https://provider.com/oauth2/user",
+		ClientID:     "idtest",
+		ClientSecret: "sectest",
+	}
+	if err := p.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	assert.Empty(t, token)
+	return err
+}
+
+// genericOAuthGetUser returns a call that fetches the user info from a
+// generic-oauth provider whose user info endpoint is served at u, presenting
+// the token in the given style
+func genericOAuthGetUser(tokenStyle string) providerCall {
+	return func(t *testing.T, u *url.URL) error {
 		p := GenericOAuth{
 			AuthURL:      "https://provider.com/oauth2/auth",
 			TokenURL:     "https://provider.com/oauth2/token",
 			UserURL:      u.JoinPath("/userinfo").String(),
 			ClientID:     "idtest",
 			ClientSecret: "sectest",
-			TokenStyle:   "header",
+			TokenStyle:   tokenStyle,
 		}
 		if err := p.Setup(); err != nil {
 			t.Fatal(err)
 		}
 		_, err := p.GetUser("123456789")
 		return err
-	})
+	}
 }
 
 func TestGenericOAuthGetUserErrorOmitsQueryToken(t *testing.T) {

@@ -17,9 +17,27 @@ import (
 // 30-second write timeout cannot cut them short: once it expires the response
 // fails, but the handler keeps waiting on the provider. Without a timeout here
 // a stalled provider would hold the callback goroutine forever. 10 seconds per
-// call keeps both calls inside the write timeout. It is a variable so that
-// tests can shorten the timeout.
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+// call keeps both calls inside the write timeout. It does not follow
+// redirects, see newHTTPClient. It is a variable so that tests can shorten
+// the timeout.
+var httpClient = newHTTPClient(10 * time.Second)
+
+// newHTTPClient returns a client for provider calls that gives up after
+// timeout and does not follow redirects. The endpoints are fixed by
+// configuration and have no reason to redirect, and following one would hand
+// credentials to whichever host the provider names: a 307 or 308 from the
+// token endpoint replays the POST body, authorization code and client secret
+// included, and any redirect sends the original URL, with the access token
+// under token-style "query", in the Referer header. The 3xx response is
+// returned as is instead, and fails as a non-2xx status.
+func newHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // maxResponseSize bounds the body read from a provider response. Token and
 // user info responses are a few kilobytes at most.

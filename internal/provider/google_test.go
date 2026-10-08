@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"net/http"
 	"net/url"
 	"testing"
 
@@ -175,16 +176,11 @@ func TestGoogleExchangeCodeFailures(t *testing.T) {
 			wantErr: "Client.Timeout exceeded",
 			stalled: true,
 		},
-	}, func(u *url.URL) error {
-		p := Google{
-			ClientID:     "idtest",
-			ClientSecret: "sectest",
-			TokenURL:     u.JoinPath("/token"),
-		}
-		token, err := p.ExchangeCode("http://example.com/_oauth", "code")
-		assert.Empty(t, token)
-		return err
-	})
+	}, googleExchangeCode)
+}
+
+func TestGoogleExchangeCodeDoesNotFollowRedirect(t *testing.T) {
+	assertRedirectNotFollowed(t, http.StatusTemporaryRedirect, "token endpoint returned HTTP 307", googleExchangeCode)
 }
 
 func TestGoogleGetUserFailures(t *testing.T) {
@@ -205,9 +201,30 @@ func TestGoogleGetUserFailures(t *testing.T) {
 			wantErr: "Client.Timeout exceeded",
 			stalled: true,
 		},
-	}, func(u *url.URL) error {
-		p := Google{UserURL: u.JoinPath("/userinfo")}
-		_, err := p.GetUser("123456789")
-		return err
-	})
+	}, googleGetUser)
+}
+
+func TestGoogleGetUserDoesNotFollowRedirect(t *testing.T) {
+	assertRedirectNotFollowed(t, http.StatusFound, "user info endpoint returned HTTP 302", googleGetUser)
+}
+
+// googleExchangeCode exchanges a code with a Google provider whose token
+// endpoint is served at u
+func googleExchangeCode(t *testing.T, u *url.URL) error {
+	p := Google{
+		ClientID:     "idtest",
+		ClientSecret: "sectest",
+		TokenURL:     u.JoinPath("/token"),
+	}
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	assert.Empty(t, token)
+	return err
+}
+
+// googleGetUser fetches the user info from a Google provider whose user info
+// endpoint is served at u
+func googleGetUser(t *testing.T, u *url.URL) error {
+	p := Google{UserURL: u.JoinPath("/userinfo")}
+	_, err := p.GetUser("123456789")
+	return err
 }
