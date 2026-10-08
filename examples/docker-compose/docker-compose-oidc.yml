@@ -1,0 +1,118 @@
+# Overlay mode with an OpenID Connect provider, letting in only users whose
+# verified email address is at example.com.
+#
+# Register https://whoami.example.com/_oauth as a redirect URI with the
+# provider, point whoami.example.com at this machine, then run:
+#
+#   SECRET=$(openssl rand -hex 32) docker compose -f docker-compose-oidc.yml up
+#
+# The service fetches the provider's discovery document at startup, and does
+# not start if it cannot.
+
+services:
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      # Only route containers that ask for it, so that traefik-forward-auth
+      # gets no router: nothing but the middleware may reach it.
+      - --providers.docker.exposedByDefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      # Traefik's default self-signed certificate is enough to try this out.
+      # The Secure cookies and their __Host- prefix need HTTPS; see
+      # INSECURE_COOKIE below for what plain http would cost.
+      - --entrypoints.websecure.http.tls=true
+      # Drop aliases of the headers traefik manages, such as X_Forwarded_User
+      # or X.Forwarded.User for X-Forwarded-User, which CGI, PHP, WSGI and Rack
+      # backends read as the real one. Needs a traefik release that has the
+      # option, as 3.7.14 does. web only redirects, but setting it there too
+      # keeps traefik from warning.
+      - --entrypoints.web.http.aliasHeadersStrategy=delete
+      - --entrypoints.websecure.http.aliasHeadersStrategy=delete
+      # Do not add --entrypoints.*.forwardedHeaders.insecure: it lets clients
+      # set the X-Forwarded-* headers the applications see and, together with
+      # trustForwardHeader, those traefik-forward-auth checks.
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - apps
+      - auth
+
+  traefik-forward-auth:
+    # Replace with the image you publish from your fork, or build it from this
+    # repository by replacing this line with "build: ../..".
+    image: ghcr.io/<your-fork>/traefik-forward-auth:latest
+    # Rules can only come from a configuration file, see below.
+    command: ["-config", "/etc/traefik-forward-auth/config.yaml"]
+    configs:
+      - source: traefik-forward-auth
+        target: /etc/traefik-forward-auth/config.yaml
+    environment:
+      - PROVIDER=oidc
+      # The issuer URL, which serves /.well-known/openid-configuration.
+      - PROVIDERS_OIDC_ISSUER_URL=https://login.example.com
+      - PROVIDERS_OIDC_CLIENT_ID=your-client-id
+      - PROVIDERS_OIDC_CLIENT_SECRET=your-client-secret
+      # Only for a provider that misbehaves on PKCE parameters.
+      # - PROVIDERS_OIDC_PKCE=false
+      - SECRET=${SECRET:?set SECRET to the output of openssl rand -hex 32}
+      - LOG_LEVEL=info
+      # Only needed behind a plain-http entrypoint. It drops the Secure
+      # attribute and the __Host- prefix, so the auth cookie travels in clear
+      # and any http origin, a network attacker's included, can plant cookies
+      # for these hosts. Never use it beyond a local test.
+      # - INSECURE_COOKIE=true
+    # No published port and no traefik labels: only traefik can reach it, on
+    # the auth network, which no application joins.
+    networks:
+      - auth
+
+  whoami:
+    image: traefik/whoami
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.whoami.rule=Host(`whoami.example.com`)
+      - traefik.http.routers.whoami.entrypoints=websecure
+      - traefik.http.routers.whoami.middlewares=forward-auth
+      # The middleware is declared here, once for every router that uses it,
+      # rather than on traefik-forward-auth, which would then need
+      # traefik.enable and would get a default router of its own.
+      - traefik.http.middlewares.forward-auth.forwardauth.address=http://traefik-forward-auth:4181
+      # Every header the service sets ("headers", X-Forwarded-User by default)
+      # must be listed here, or clients can send their own.
+      - traefik.http.middlewares.forward-auth.forwardauth.authResponseHeaders=X-Forwarded-User
+      # Must be false; set it explicitly, as traefik treats it unset
+      # differently, and warns.
+      - traefik.http.middlewares.forward-auth.forwardauth.trustForwardHeader=false
+    networks:
+      - apps
+
+configs:
+  traefik-forward-auth:
+    # An auth-rule on email is only as good as the provider's verification of
+    # it, so require email_verified too; the claim must be in the ID token.
+    # The default rule sets the built-in priority, -10000: without it, it
+    # would rank by the length of its route-rule, above any shorter rule.
+    # "$$" is compose's escape for a literal "$".
+    content: |
+      info-fields:
+        - email
+        - email_verified
+      rules:
+        default:
+          action: auth
+          priority: -10000
+          auth-rule: 'In(`email_verified`, `true`) && Regexp(`email`, `^[^@]+@example\.com$$`)'
+
+networks:
+  # Traefik and the applications it routes to.
+  apps:
+  # Traefik and traefik-forward-auth only. Not internal, as the service has to
+  # reach the provider.
+  auth:
