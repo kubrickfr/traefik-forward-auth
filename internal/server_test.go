@@ -627,6 +627,58 @@ func TestServerAuthCallbackUserFailure(t *testing.T) {
 	assert.Equal(503, res.StatusCode, "auth callback should handle failed user request")
 }
 
+func TestServerAuthCallbackCookieFailure(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	// Setup OAuth server
+	server, serverURL := NewOAuthServer(t)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/token",
+	}
+	config.Providers.Google.UserURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/userinfo",
+	}
+
+	// No userinfo from the provider can make the real MakeCookie fail, since
+	// LimitFields reduces it to strings, so fail it at the seam instead
+	orig := makeCookie
+	t.Cleanup(func() { makeCookie = orig })
+	makeCookie = func(*http.Request, any) (*http.Cookie, error) {
+		return nil, fmt.Errorf("signing failed")
+	}
+
+	// Should stop at the error, without setting a cookie or redirecting
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state=12345678901234567890123456789012:google:http://example.com")
+	c := MakeCSRFCookie(req, "12345678901234567890123456789012")
+	res, body := doHttpRequest(req, c)
+	assert.Equal(500, res.StatusCode, "auth callback should handle failure to make the cookie")
+	assert.Equal("Internal server error\n", body)
+	assert.Empty(res.Header.Get("Location"), "auth callback should not redirect without a cookie")
+	for _, rc := range res.Cookies() {
+		assert.NotEqual(config.CookieName, rc.Name, "auth callback should not set an auth cookie")
+	}
+
+	// The CSRF cookie is cleared before the cookie is made, and should still be
+	cleared, set := splitCSRFCookies(res)
+	clearedNames := lo.Map(cleared, func(rc *http.Cookie, _ int) string { return rc.Name })
+	assert.Equal([]string{c.Name}, clearedNames, "auth callback should still clear the csrf cookie")
+	assert.Empty(set, "auth callback should not set a csrf cookie")
+
+	messages := lo.Map(hook.AllEntries(), func(e *logrus.Entry, _ int) string { return e.Message })
+	assert.Contains(messages, "Error making cookie")
+	assert.NotContains(messages, "Successfully generated auth cookie, redirecting user.",
+		"the handler should return after the error, not carry on as if it had succeeded")
+}
+
 func TestServerLogout(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)

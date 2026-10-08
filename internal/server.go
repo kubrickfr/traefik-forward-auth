@@ -235,6 +235,11 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 	}
 }
 
+// makeCookie is the MakeCookie that AuthCallbackHandler calls. It is a variable
+// only so that tests can make it fail: no userinfo that gets through
+// LimitFields can make the real one return an error.
+var makeCookie = MakeCookie
+
 // AuthCallbackHandler Handles auth callback request
 func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -334,10 +339,11 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		}
 
 		// Generate cookie
-		cookie, err := MakeCookie(r, userinfo)
+		cookie, err := makeCookie(r, userinfo)
 		if err != nil {
 			logger.WithField("error", err).Error("Error making cookie")
 			http.Error(w, "Internal server error", 500)
+			return
 		}
 		http.SetCookie(w, cookie)
 		logger.WithFields(logrus.Fields{
