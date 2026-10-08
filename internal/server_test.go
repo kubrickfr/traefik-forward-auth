@@ -641,6 +641,69 @@ func TestServerLogout(t *testing.T) {
 
 }
 
+func TestServerLoginLogoutRedirect(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["login"] = &Rule{
+		Action:    "login",
+		RouteRule: "Path(`/_oauth/login`)",
+		Priority:  1,
+		AuthRule:  "True()",
+	}
+	config.Rules["logout"] = &Rule{
+		Action:    "logout",
+		RouteRule: "Path(`/_oauth/logout`)",
+		Priority:  1,
+		AuthRule:  "True()",
+	}
+
+	newRequest := func(path, redirect string) *http.Request {
+		return newHTTPRequest("GET", "https://app.example.com"+path+"?redirect="+url.QueryEscape(redirect))
+	}
+	authCookie := func(r *http.Request) *http.Cookie {
+		return lo.Must(MakeCookie(r, m{"email": "test@example.com"}))
+	}
+
+	// A redirect off the request origin is refused outright, by both actions,
+	// whether or not the user is logged in. The opaque forms are the ones
+	// browsers resolve to https://evil.com/.
+	for _, redirect := range []string{"https:evil.com", `https:\\evil.com`, "https://evil.com/"} {
+		for _, path := range []string{"/_oauth/login", "/_oauth/logout"} {
+			for _, loggedIn := range []bool{false, true} {
+				req := newRequest(path, redirect)
+				var c *http.Cookie
+				if loggedIn {
+					c = authCookie(req)
+				}
+				res, _ := doHttpRequest(req, c)
+				assert.Equal(400, res.StatusCode, "%s, logged in %v: redirect %q should be refused", path, loggedIn, redirect)
+				assert.Empty(res.Header.Get("Location"), "%s, logged in %v: redirect %q should not be followed", path, loggedIn, redirect)
+			}
+		}
+	}
+
+	// Logout sends the user to the path on the request origin
+	res, _ := doHttpRequest(newRequest("/_oauth/logout", "/x"), nil)
+	require.Equal(t, 307, res.StatusCode, "logout should redirect")
+	assert.Equal("https://app.example.com/x", res.Header.Get("Location"))
+
+	// Login without a valid cookie starts a flow that returns to the path on
+	// the request origin
+	res, _ = doHttpRequest(newRequest("/_oauth/login", "/x"), nil)
+	require.Equal(t, 307, res.StatusCode, "login should redirect to the provider")
+	fwd := lo.Must(res.Location())
+	assert.Equal("accounts.google.com", fwd.Host, "login should redirect to the provider")
+	parts := strings.SplitN(fwd.Query().Get("state"), ":", 3)
+	require.Len(t, parts, 3)
+	assert.Equal("https://app.example.com/x", parts[2], "the flow should return to the redirect")
+
+	// Login with a valid cookie goes straight to the path on the request origin
+	req := newRequest("/_oauth/login", "/x")
+	res, _ = doHttpRequest(req, authCookie(req))
+	require.Equal(t, 307, res.StatusCode, "login should redirect")
+	assert.Equal("https://app.example.com/x", res.Header.Get("Location"))
+}
+
 func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

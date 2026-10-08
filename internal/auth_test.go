@@ -1,6 +1,7 @@
 package tfa
 
 import (
+	"cmp"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,6 +56,76 @@ func TestGetRedirectURI(t *testing.T) {
 			}
 			got := GetRedirectURI(req)
 			assert.Equal(t, cc.want, got)
+		})
+	}
+}
+
+func TestValidateLoginRedirect(t *testing.T) {
+	newRequest := func(proto, host string) *http.Request {
+		r := httptest.NewRequest("GET", "/_oauth/logout", nil)
+		if proto != "" {
+			r.Header.Set("X-Forwarded-Proto", proto)
+		}
+		if host != "" {
+			r.Header.Set("X-Forwarded-Host", host)
+		}
+		return r
+	}
+
+	cases := []struct {
+		name     string
+		proto    string // X-Forwarded-Proto, "https" when empty
+		noHost   bool   // omit X-Forwarded-Host, otherwise "app.example.com"
+		redirect string
+		want     string // the URL an accepted redirect resolves to
+		wantErr  string // the reason a rejected redirect is refused
+	}{
+		// Accepted, always rebuilt on the request origin
+		{name: "path with query", redirect: "/ok?x=1", want: "https://app.example.com/ok?x=1"},
+		{name: "root", redirect: "/", want: "https://app.example.com/"},
+		{name: "absolute url on the request origin", redirect: "https://app.example.com/ok?x=1", want: "https://app.example.com/ok?x=1"},
+		{name: "path keeps its encoding", redirect: "/a%20b", want: "https://app.example.com/a%20b"},
+		{name: "path keeps an encoded slash", redirect: "/a%2Fb", want: "https://app.example.com/a%2Fb"},
+		{name: "leading double slash stays a path", redirect: "//evil.com/x", want: "https://app.example.com//evil.com/x"},
+		{name: "path takes the request scheme", proto: "http", redirect: "/x", want: "http://app.example.com/x"},
+
+		// Rejected
+		{name: "opaque url", redirect: "https:evil.com", wantErr: "without an authority"},
+		{name: "opaque url with backslashes", redirect: `https:\\evil.com`, wantErr: "without an authority"},
+		{name: "javascript url", redirect: "javascript:alert(1)", wantErr: "without an authority"},
+		{name: "other host", redirect: "https://evil.com/", wantErr: "host mismatch"},
+		{name: "userinfo", redirect: "https://app.example.com@evil.com/", wantErr: "userinfo"},
+		{name: "request host as a prefix", redirect: "https://app.example.com.evil.com/", wantErr: "host mismatch"},
+		{name: "port mismatch", redirect: "https://app.example.com:8443/x", wantErr: "host mismatch"},
+		{name: "scheme mismatch", redirect: "http://app.example.com/x", wantErr: "scheme mismatch"},
+		{name: "scheme mismatch with the request", proto: "http", redirect: "https://app.example.com/x", wantErr: "scheme mismatch"},
+		{name: "other scheme", redirect: "ftp://app.example.com/x", wantErr: "scheme mismatch"},
+		{name: "empty authority", redirect: "https:///evil.com", wantErr: "host mismatch"},
+		{name: "rootless path after scheme", redirect: "https:/evil.com", wantErr: "host mismatch"},
+		{name: "leading slash backslash", redirect: `/\evil.com`, wantErr: "must not start"},
+		{name: "fragment", redirect: "/x#y", wantErr: "fragment"},
+		{name: "relative path", redirect: "x/y", wantErr: "absolute path or an absolute URL"},
+		{name: "bare host", redirect: "evil.com", wantErr: "absolute path or an absolute URL"},
+		{name: "control character", redirect: "/\t/evil.com", wantErr: "absolute path or an absolute URL"},
+		{name: "empty", redirect: "", wantErr: "empty"},
+		{name: "request with an unsupported scheme", proto: "ws", redirect: "/x", wantErr: "unsupported request scheme"},
+		{name: "request without forwarded host", noHost: true, redirect: "/x", wantErr: "request host is missing"},
+	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			proto, host := cmp.Or(cc.proto, "https"), "app.example.com"
+			if cc.noHost {
+				host = ""
+			}
+
+			got, err := ValidateLoginRedirect(newRequest(proto, host), cc.redirect)
+			if cc.wantErr != "" {
+				assert.ErrorContains(t, err, cc.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, cc.want, got.String())
 		})
 	}
 }
