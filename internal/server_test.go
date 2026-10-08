@@ -82,7 +82,8 @@ func TestServerRootHandler(t *testing.T) {
 }
 
 func TestHasDotSegment(t *testing.T) {
-	// Paths as url.ParseRequestURI leaves them in URL.Path, already decoded once
+	// Readings as backendPathViews lists them, already decoded: decoding
+	// further is its job, see TestBackendPathViews
 	tests := []struct {
 		path string
 		want bool
@@ -101,9 +102,7 @@ func TestHasDotSegment(t *testing.T) {
 		{"/public/..;jsessionid=1/admin", true},
 		{"/public/.;/admin", true},
 		{`/public/..\admin`, true},
-		// Double encoding, decoded once by url.Parse
-		{"/public/%2e%2e/admin", true},
-		{"/public/%2F..%2Fadmin", true},
+		{"/public/%2e%2e/admin", false},
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, hasDotSegment(tt.path), "hasDotSegment(%q)", tt.path)
@@ -216,7 +215,7 @@ func TestServerRootHandlerLogsRejection(t *testing.T) {
 	assert.Equal("/public//../x", path)
 }
 
-func TestDecodedRoutingView(t *testing.T) {
+func TestRoutingView(t *testing.T) {
 	assert := assert.New(t)
 
 	tests := []struct {
@@ -235,7 +234,7 @@ func TestDecodedRoutingView(t *testing.T) {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.URL = u
 
-		view := decodedRoutingView(r)
+		view := routingView(r, r.URL.Path)
 		assert.Equal(tt.wantPath, view.URL.Path, "path of %q", tt.uri)
 		assert.Equal(tt.wantEscapedPath, view.URL.EscapedPath(), "escaped path of %q", tt.uri)
 		assert.Equal("q=1", view.URL.RawQuery, "query of %q", tt.uri)
@@ -350,6 +349,155 @@ func TestServerRootHandlerDecodedViewKeepsSubDelims(t *testing.T) {
 	// The gateway keeps %28 and %29 and falls to the default auth rule, while
 	// a backend that decodes the path serves /wiki/Foo_(bar)
 	assert.Equal(400, statusFor("/wiki/Foo_%28bar%29"), "escaped parentheses should be rejected")
+}
+
+func TestBackendPathViews(t *testing.T) {
+	type reading struct{ steps, path string }
+	readingsOf := func(uri string) ([]reading, bool) {
+		u, err := url.ParseRequestURI(uri)
+		require.NoError(t, err)
+		r := httptest.NewRequest("GET", "/", nil)
+		r.URL = u
+
+		views, ok := backendPathViews(r)
+		readings := make([]reading, 0, len(views))
+		for _, v := range views {
+			assert.Equal(t, strings.ReplaceAll(v.path, `\`, "/"), v.req.URL.Path, "view of %q routes on its reading", v.path)
+			readings = append(readings, reading{v.steps, v.path})
+		}
+		return readings, ok
+	}
+
+	tests := []struct {
+		uri  string
+		want []reading
+	}{
+		{"/a/b", []reading{{"decode", "/a/b"}}},
+		{"/a%252Fb;p/c", []reading{
+			{"decode", "/a%2Fb;p/c"},
+			{"cut-params,decode", "/a%2Fb/c"},
+			{"decode,decode", "/a/b;p/c"},
+			{"cut-params,decode,decode", "/a/b/c"},
+		}},
+		// Cutting before decoding, as Tomcat does, takes the %2F with it
+		{"/a;x%2F/b", []reading{
+			{"decode", "/a;x//b"},
+			{"cut-params,decode", "/a/b"},
+			{"decode,cut-params", "/a//b"},
+		}},
+		// A stray "%" does not stop the rest being decoded
+		{"/a%252Fb%25zz", []reading{
+			{"decode", "/a%2Fb%zz"},
+			{"decode,decode", "/a/b%zz"},
+		}},
+	}
+	for _, tt := range tests {
+		got, ok := readingsOf(tt.uri)
+		assert.True(t, ok, "%q should be within the bound", tt.uri)
+		assert.Equal(t, tt.want, got, "readings of %q", tt.uri)
+	}
+
+	// "/" encoded n times over needs n decodings
+	encodedSlash := func(n int) string { return "%" + strings.Repeat("25", n-1) + "2F" }
+	got, ok := readingsOf("/x/" + encodedSlash(1+maxExtraDecodes))
+	assert.True(t, ok, "a path that stops changing at the bound should be read")
+	assert.Equal(t, reading{strings.Repeat("decode,", maxExtraDecodes) + "decode", "/x//"}, got[len(got)-1])
+	_, ok = readingsOf("/x/" + encodedSlash(2+maxExtraDecodes))
+	assert.False(t, ok, "a path that still changes past the bound should not be read")
+}
+
+func TestServerRootHandlerRejectsDeeperReadings(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["api"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/api`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	config.Rules["api-admin"] = &Rule{
+		Action:    "auth",
+		RouteRule: "PathPrefix(`/api/admin`)",
+		Priority:  200,
+		AuthRule:  "True()",
+	}
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// Under PathPrefix(`/api`) however the path is read
+	assert.Equal(200, statusFor("/api;v=1/x"), "/api;v=1/x should be allowed")
+
+	// Under PathPrefix(`/api/admin`) however the path is read
+	code := statusFor("/api/admin;v=1/x")
+	assert.True(300 <= code && code < 400, "/api/admin;v=1/x should be redirected to login, got %d", code)
+
+	// Each is routed on PathPrefix(`/api`), while some reading of it is
+	// /api/admin/x
+	for _, uri := range []string{
+		"/api%252Fadmin/x",
+		"/api%25252Fadmin/x",
+		"/api;v=1/admin/x",
+		"/api%3Bv=1/admin/x",
+		"/api%253Bv=1/admin/x",
+		"/api;x%2F/admin/x",
+		"/api%252Fadmin/x%25zz",
+	} {
+		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
+	}
+
+	// The log says which reading disagreed
+	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
+		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
+	})
+	require.Len(t, entries, 7)
+	assert.Equal("/api;x%2F/admin/x", entries[5].Data["path"])
+	assert.Equal("cut-params,decode", entries[5].Data["view"])
+	assert.Equal("/api/admin/x", entries[5].Data["decoded_path"])
+}
+
+func TestServerRootHandlerPathParamsAndDeepEncoding(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["public"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/public`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	encodedSlash := func(n int) string { return "%" + strings.Repeat("25", n-1) + "2F" }
+
+	for _, uri := range []string{
+		"/public;v=1/x",
+		// A literal "%" in the end, which never decodes to a separator
+		"/public/x%2525",
+		"/public/" + encodedSlash(1+maxExtraDecodes),
+	} {
+		assert.Equal(200, statusFor(uri), "%q should be allowed", uri)
+	}
+
+	for _, uri := range []string{
+		// Triple encoding
+		"/public/%25252e%25252e/admin",
+		"/public/" + encodedSlash(2+maxExtraDecodes),
+	} {
+		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
+	}
 }
 
 func TestServerAuthHandlerInvalid(t *testing.T) {
