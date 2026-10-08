@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -47,13 +48,17 @@ func (s *Server) buildRoutes() {
 		log.Fatal(err)
 	}
 
-	// Let's build a router
-	for name, rule := range config.Rules {
+	// Let's build a router. The muxer tries routes by descending priority,
+	// and routes of equal priority in the order they were added, so add them
+	// in the order of their names: a tie between rules is broken by name,
+	// rather than by the order a walk of the map happens to take, which
+	// changes from one start to the next.
+	for _, name := range slices.Sorted(maps.Keys(config.Rules)) {
+		rule := config.Rules[name]
 		// err should not occur because rule is validated beforehand
-		priority := lo.Ternary(rule.Priority == 0, routerule.GetRulePriority(rule.RouteRule), rule.Priority)
 		authPred := lo.Must(authrule.NewAuthRule(rule.AuthRule, config.InfoFields))
 		handler := s.Handler(rule.Action, config.Provider, name, authPred)
-		lo.Must0(s.muxer.AddRoute(rule.RouteRule, priority, handler))
+		lo.Must0(s.muxer.AddRoute(rule.RouteRule, rule.routePriority(), handler))
 	}
 }
 
@@ -470,7 +475,7 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 				err = urlErr.Err
 			}
 			s.logger(r, "Root", "none", "Rejecting request").
-				WithError(err).
+				WithField("error", logValue(err.Error())).
 				Warn("Rejecting request with an unparseable forwarded URI")
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
@@ -647,7 +652,7 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 		}
 	} else {
 		unauthorized = func(w http.ResponseWriter) {
-			http.Error(w, "Unauthorized", 401)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		}
 	}
 
@@ -664,9 +669,9 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 		} else {
 			ok, err := config.IsIPAddressAuthenticated(ipAddr)
 			if err != nil {
-				logger.WithField("error", err).Warn("Invalid forwarded for")
+				logger.WithField("error", logValue(err.Error())).Warn("Invalid forwarded for")
 			} else if ok {
-				logger.WithField("addr", ipAddr).Info("Authenticated remote address")
+				logger.WithField("addr", logValueTail(ipAddr)).Info("Authenticated remote address")
 				w.WriteHeader(200)
 				return
 			}
@@ -686,7 +691,7 @@ func (s *Server) authHandler(providerName, rule string, mode authMode, authPred 
 		// Validate user
 		valid := authPred(userinfo)
 		if !valid {
-			logger.WithField("userinfo", escapeNewlines(fmt.Sprintf("%v", userinfo))).Warn("Invalid user")
+			logger.WithField("userinfo", logValue(fmt.Sprintf("%v", userinfo))).Warn("Invalid user")
 			unauthorized(w)
 			return
 		}
@@ -718,7 +723,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 			logger.WithFields(logrus.Fields{
 				"error": err,
 			}).Warn("Error validating state")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -726,7 +731,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		c, err := FindCSRFCookie(r, state)
 		if err != nil {
 			logger.Info("Missing csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -737,7 +742,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 				"error":       err,
 				"csrf_cookie": c.Name,
 			}).Warn("Error validating csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -749,11 +754,11 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		p, err := config.GetProvider(providerName)
 		if err != nil {
 			logger.WithFields(logrus.Fields{
-				"error":       err,
+				"error":       logValue(err.Error()),
 				"csrf_cookie": c.Name,
-				"provider":    providerName,
+				"provider":    logValue(providerName),
 			}).Warn("Invalid provider in csrf cookie")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -764,9 +769,9 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		redirectURL, err := ValidateRedirect(r, redirect)
 		if err != nil {
 			logger.WithFields(logrus.Fields{
-				"received_redirect": redirect,
-			}).Warnf("Invalid redirect in CSRF. %v", err)
-			http.Error(w, "Not authorized", 401)
+				"received_redirect": logValue(redirect),
+			}).Warnf("Invalid redirect in CSRF. %s", logValue(err.Error()))
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 
@@ -782,8 +787,8 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		}
 		if authError != "" {
 			// Other errors such as provider server error
-			logger.WithField("provider_error", authError).Error("Authorize failed with provider")
-			http.Error(w, "Provider error", 500)
+			logger.WithField("provider_error", logValue(authError)).Error("Authorize failed with provider")
+			http.Error(w, "Provider error", http.StatusInternalServerError)
 			return
 		}
 
@@ -792,7 +797,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		oauthToken, err := p.ExchangeCode(redirectUri(r), r.URL.Query().Get("code"), flow)
 		if err != nil {
 			logger.WithField("error", err).Error("Code exchange failed with provider")
-			http.Error(w, "Service unavailable", 503)
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -806,12 +811,12 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 				"error":    err,
 				"provider": providerName,
 			}).Warn("ID token does not belong to the login flow")
-			http.Error(w, "Not authorized", 401)
+			http.Error(w, "Not authorized", http.StatusUnauthorized)
 			return
 		}
 		if err != nil {
 			logger.WithField("error", err).Error("Error getting user")
-			http.Error(w, "Service unavailable", 503)
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -819,7 +824,7 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		userinfo, err = token.LimitFields(userinfo, config.InfoFields)
 		if err != nil {
 			logger.WithField("error", err).Error("Error limiting fields from raw userinfo")
-			http.Error(w, "Internal server error", 500)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
@@ -827,13 +832,13 @@ func (s *Server) AuthCallbackHandler() http.HandlerFunc {
 		cookie, err := makeCookie(r, userinfo)
 		if err != nil {
 			logger.WithField("error", err).Error("Error making cookie")
-			http.Error(w, "Internal server error", 500)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		http.SetCookie(w, cookie)
 		logger.WithFields(logrus.Fields{
 			"provider": providerName,
-			"redirect": redirect,
+			"redirect": logValue(redirect),
 			"userinfo": userinfo,
 		}).Info("Successfully generated auth cookie, redirecting user.")
 
@@ -855,8 +860,8 @@ func (s *Server) LoginHandler(providerName string) http.HandlerFunc {
 		redirectURL, err := ValidateLoginRedirect(r, redirect)
 		if err != nil {
 			logger.WithFields(logrus.Fields{
-				"received_redirect": redirect,
-			}).Warnf("Invalid redirect in login: %v", err)
+				"received_redirect": logValue(redirect),
+			}).Warnf("Invalid redirect in login: %s", logValue(err.Error()))
 			http.Error(w, "Invalid redirect: "+err.Error(), 400)
 			return
 		}
@@ -864,7 +869,7 @@ func (s *Server) LoginHandler(providerName string) http.HandlerFunc {
 		// Get user
 		userinfo := GetUserinfoFromCookie(r)
 		if userinfo != nil { // Already logged in
-			http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
+			http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther) // #nosec G710 -- ValidateLoginRedirect rebuilds the URL from the forwarded origin
 			return
 		}
 
@@ -894,13 +899,13 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 		redirectURL, err := ValidateLoginRedirect(r, redirect)
 		if err != nil {
 			logger.WithFields(logrus.Fields{
-				"received_redirect": redirect,
-			}).Warnf("Invalid redirect in login: %v", err)
+				"received_redirect": logValue(redirect),
+			}).Warnf("Invalid redirect in logout: %s", logValue(err.Error()))
 			http.Error(w, "Invalid redirect: "+err.Error(), 400)
 			return
 		}
 
-		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther)
+		http.Redirect(w, r, redirectURL.String(), http.StatusSeeOther) // #nosec G710 -- ValidateLoginRedirect rebuilds the URL from the forwarded origin
 	}
 }
 
@@ -926,10 +931,10 @@ const maxCSRFCookies = 5
 
 func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *http.Request, p provider.Provider, returnUrl string, allowPrompt bool) {
 	// Error indicates no cookie, generate nonce
-	err, nonce := Nonce()
+	nonce, err := Nonce()
 	if err != nil {
 		logger.WithField("error", err).Error("Error generating nonce")
-		http.Error(w, "Service unavailable", 503)
+		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -971,7 +976,7 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 
 	logger.WithFields(logrus.Fields{
 		"csrf_cookie": csrf.Name,
-		"login_url":   loginURL,
+		"login_url":   logValue(loginURL),
 	}).Debug("Set CSRF cookie and redirected to provider login url")
 }
 
@@ -1031,21 +1036,35 @@ func redactedURI(uri string) string {
 // cookieNames lists the names of the request's cookies. Values are deliberately
 // omitted: the auth cookie is a bearer credential and the CSRF cookie is a live
 // login nonce, neither of which belongs in a log.
+//
+// The list is bounded as well: once the names, each counted with the two
+// bytes of a separator such as ", ", come to more than maxLoggedURILen
+// bytes, the rest are left out, and counted in a last entry, "...[N more]".
+// Counting the separators bounds a list of many short names as well as one
+// of a few long ones.
 func cookieNames(r *http.Request) []string {
 	cookies := r.Cookies()
 	names := make([]string, 0, len(cookies))
-	for _, c := range cookies {
+	total := 0
+	for i, c := range cookies {
+		if total += len(c.Name) + 2; total > maxLoggedURILen {
+			return append(names, fmt.Sprintf("...[%d more]", len(cookies)-i))
+		}
 		names = append(names, c.Name)
 	}
 	return names
 }
 
-// maxLoggedURILen bounds how much of a value taken from the request the fields
-// s.logger sets hold, the forwarded URI, method, proto, host and source IP,
-// and so do the path and decoded_path fields RootHandler adds, so that those
-// do not grow with the request's headers. Fields that other handlers add from
-// the request, such as state or received_redirect, are not bounded here. A
-// callback URI, credentials and all, is well within the bound.
+// maxLoggedURILen bounds how much of a value taken from the request any log
+// field or message holds, so that no log line grows with the request's
+// headers. That covers every field that holds one: those s.logger sets, the
+// forwarded URI, method, proto, host, source IP and cookie names, those
+// RootHandler adds, and those the other handlers add, such as
+// received_redirect, the redirect and provider read from the state, the
+// provider's error parameter, the login URL, which carries the state, and the
+// error messages that echo any of these. Each goes through logValue,
+// logValueTail or logURI, or for the cookie names cookieNames. A callback URI,
+// credentials and all, is well within the bound.
 const maxLoggedURILen = 2048
 
 // truncateForLog cuts s to at most maxLoggedURILen bytes, at a rune boundary,

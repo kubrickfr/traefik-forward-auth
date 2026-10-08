@@ -83,8 +83,7 @@ func (g *Google) GetLoginURL(redirectURI, state string, flow FlowParams, allowPr
 		q.Set("code_challenge_method", "S256")
 	}
 
-	var u url.URL
-	u = *g.LoginURL
+	u := *g.LoginURL
 	u.RawQuery = q.Encode()
 
 	return u.String()

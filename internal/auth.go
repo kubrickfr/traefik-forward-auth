@@ -195,7 +195,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 		return nil, err
 	}
 
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     authCookieName(r),
 		Value:    value,
 		Path:     "/",
@@ -209,7 +209,7 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 
 // ClearCookie clears the auth cookie
 func ClearCookie(r *http.Request) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     authCookieName(r),
 		Value:    "",
 		Path:     "/",
@@ -242,7 +242,7 @@ func clearLegacyCookie(r *http.Request) []*http.Cookie {
 		return nil
 	}
 	legacy := func(domain string) *http.Cookie {
-		c := ClearCookie(r)
+		c := ClearCookie(r) // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		c.Name = config.CookieName
 		c.Domain = domain
 		return c
@@ -296,7 +296,7 @@ func isCSRFCookie(r *http.Request, name string) bool {
 // the callback path with a top level cross-site GET, and the cookie has to be
 // sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     csrfCookieName(r, stateToken(nonce)),
 		Value:    nonce,
 		Path:     "/",
@@ -310,7 +310,7 @@ func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 
 // ClearCSRFCookie makes an expired csrf cookie to clear csrf cookie
 func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
-	return &http.Cookie{
+	return &http.Cookie{ // #nosec G124 -- Secure follows the insecure-cookie option; HttpOnly and SameSite=Lax are set
 		Name:     c.Name,
 		Value:    "",
 		Path:     "/",
@@ -329,10 +329,17 @@ func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 }
 
 // ValidateCSRFCookie validates the csrf cookie against state: the state must
-// start with the state token of the nonce the cookie holds
+// start with the state token of the nonce the cookie holds, followed by ":",
+// as MakeState makes it
 func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider string, redirect string, err error) {
 	if len(c.Value) != 32 {
 		return false, "", "", errors.New("invalid CSRF cookie value")
+	}
+
+	// Check the separator after the state token, which also bounds the slicing
+	// below for a state ValidateState did not check
+	if len(state) <= 32 || state[32] != ':' {
+		return false, "", "", errors.New(`invalid CSRF state format: expected ":" after the state token`)
 	}
 
 	// Check nonce match
@@ -424,14 +431,14 @@ func ValidateState(state string) error {
 }
 
 // Nonce generates a random nonce
-func Nonce() (error, string) {
+func Nonce() (string, error) {
 	nonce := make([]byte, 16)
 	_, err := rand.Read(nonce)
 	if err != nil {
-		return err, ""
+		return "", err
 	}
 
-	return nil, fmt.Sprintf("%x", nonce)
+	return fmt.Sprintf("%x", nonce), nil
 }
 
 // Cookie domain

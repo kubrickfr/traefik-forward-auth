@@ -1168,7 +1168,7 @@ func TestServerAuthNoRedirectPreservesCSRFCookie(t *testing.T) {
 	// oldest CSRF cookies past maxCSRFCookies). "auth-no-redirect" must never
 	// do that, or it would break an interactive login happening in another tab
 	// of the same browser.
-	_, nonce := Nonce()
+	nonce, _ := Nonce()
 	inFlight := MakeCSRFCookie(newHTTPRequest("GET", "http://example.com/"), nonce)
 
 	req := newHTTPRequest("GET", "http://example.com/api/v2/thing")
@@ -2211,6 +2211,214 @@ func TestServerDefaultAction(t *testing.T) {
 	assert.Equal(200, res.StatusCode, "request should be allowed with default handler")
 }
 
+func TestServerOverriddenDefaultRuleKeepsCallback(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	// An overridden default rule without a priority is ranked by its length,
+	// 15 here, which used to outrank the callback rule, at priority 1, so
+	// that the callback was handled by the default rule and the login never
+	// completed. The callback rule now outranks it.
+	config = lo.Must(NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+  default:
+    action: soft-auth
+`)))
+	log = NewDefaultLogger(config)
+
+	nonce := "12345678901234567890123456789012"
+	server, serverURL := NewOAuthServer(t, DeriveFlowParams(config.secretBytes, nonce).PKCEVerifier)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/token"}
+	config.Providers.Google.UserURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/userinfo"}
+
+	// The default rule still applies elsewhere
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/random"), nil)
+	assert.Equal(200, res.StatusCode, "the overridden default rule should soft-auth other paths")
+
+	// The callback reaches the callback handler, which refuses it without a
+	// state rather than letting it through
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+
+	// and completes a valid login
+	req, c := newCallbackRequest("http://example.com/_oauth", nonce, "http://example.com/x")
+	res, _ = doHttpRequest(req, c)
+	require.Equal(303, res.StatusCode, "a valid callback should complete the login")
+	assert.Equal("http://example.com/x", res.Header.Get("Location"))
+	assert.True(lo.ContainsBy(res.Cookies(), func(rc *http.Cookie) bool {
+		return rc.Name == "__Host-_forward_auth" && rc.Value != ""
+	}), "the callback should set the auth cookie")
+}
+
+// loadTestConfig sets the global config and logger from the given rules,
+// on top of a Google provider
+func loadTestConfig(t *testing.T, rules string) {
+	t.Helper()
+	c, err := NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+`+rules))
+	require.NoError(t, err)
+	config = c
+	log = NewDefaultLogger(config)
+}
+
+func TestServerOverriddenDefaultRuleKeepsOrder(t *testing.T) {
+	assert := assert.New(t)
+
+	// An overridden default rule without a priority keeps ranking by its
+	// length, 18, above a shorter rule of the operator's, 13, as before the
+	// built-in rules got their precedence: no rule of the operator's changes
+	// rank
+	loadTestConfig(t, `
+  default:
+    action: auth
+    route-rule: `+"PathPrefix(`/app`)"+`
+  public:
+    action: allow
+    route-rule: `+"Path(`/app/a`)"+`
+`)
+
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/app/a"), nil)
+	require.Equal(t, 303, res.StatusCode, "the overridden default rule should still outrank the shorter allow rule")
+	fwd, _ := res.Location()
+	assert.Equal("accounts.google.com", fwd.Host, "/app/a should still demand a login")
+
+	// and still loses to the callback rule
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+}
+
+func TestServerOverriddenBuiltinRulesKeepOrder(t *testing.T) {
+	for _, override := range []struct {
+		name, action string
+		elsewhere    int
+	}{
+		{"health", "allow", 200},
+		{"callback", "callback", 401},
+	} {
+		t.Run(override.name, func(t *testing.T) {
+			assert := assert.New(t)
+
+			// An override of a built-in rule with a broad route-rule and no
+			// priority is ranked by its length, 15, as any rule is, rather
+			// than given the precedence of the built-in rule, and does not
+			// outrank a longer rule of the operator's, 20
+			loadTestConfig(t, `
+  `+override.name+`:
+    action: `+override.action+`
+    route-rule: `+"PathPrefix(`/`)"+`
+  admin:
+    action: auth
+    route-rule: `+"PathPrefix(`/admin`)"+`
+`)
+
+			res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/admin"), nil)
+			require.Equal(t, 303, res.StatusCode, "/admin should still be handled by the auth rule")
+			fwd, _ := res.Location()
+			assert.Equal("accounts.google.com", fwd.Host, "/admin should still demand a login")
+
+			res, _ = doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+			assert.Equal(override.elsewhere, res.StatusCode, "/x should be handled by the overriding rule")
+		})
+	}
+}
+
+func TestServerCallbackOutranksOperatorRules(t *testing.T) {
+	assert := assert.New(t)
+
+	// An allow rule that also matches the callback path, at a priority of the
+	// operator's own, no longer takes the provider's redirect back
+	loadTestConfig(t, `
+  public:
+    action: allow
+    route-rule: `+"PathPrefix(`/`)"+`
+    priority: 100
+`)
+
+	res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+	assert.Equal(200, res.StatusCode, "the allow rule should apply elsewhere")
+
+	res, body := doHttpRequest(newHTTPRequest("GET", "http://example.com/_oauth"), nil)
+	assert.Equal(401, res.StatusCode, "the callback should be handled by the callback rule")
+	assert.Contains(body, "Not authorized")
+}
+
+func TestServerHealthOutranksOperatorRules(t *testing.T) {
+	for _, action := range []string{"auth", "allow"} {
+		t.Run(action, func(t *testing.T) {
+			assert := assert.New(t)
+
+			// A catch-all rule of the operator's, at a priority of its own,
+			// leaves the health check made to the gateway itself alone
+			loadTestConfig(t, `
+  all:
+    action: `+action+`
+    route-rule: `+"PathPrefix(`/`)"+`
+    priority: 100
+`)
+			var hook *test.Hook
+			log, hook = test.NewNullLogger()
+			log.SetLevel(logrus.DebugLevel)
+
+			w := httptest.NewRecorder()
+			NewServer().RootHandler(w, httptest.NewRequest("GET", "/healthz", nil))
+			assert.Equal(200, w.Code, "/healthz without forwarded headers should be allowed")
+			assert.True(lo.ContainsBy(hook.AllEntries(), func(e *logrus.Entry) bool {
+				return e.Data["handler"] == "Allow" && e.Data["rule"] == "health"
+			}), "/healthz should be answered by the health rule")
+
+			// A forwarded request to /healthz is the operator's to rule on
+			res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/healthz"), nil)
+			assert.Equal(lo.Ternary(action == "auth", 303, 200), res.StatusCode,
+				"a forwarded /healthz should be handled by the operator's rule")
+		})
+	}
+}
+
+func TestServerEqualPriorityRulesInNameOrder(t *testing.T) {
+	for _, order := range []struct {
+		first, second string
+		want          int
+	}{
+		{"allow", "auth", 200},
+		{"auth", "allow", 303},
+	} {
+		t.Run(order.first+" first", func(t *testing.T) {
+			// Rules of equal priority are tried in the order of their names,
+			// whatever the order the config map yields them in
+			loadTestConfig(t, `
+  a:
+    action: `+order.first+`
+    route-rule: `+"PathPrefix(`/x`)"+`
+    priority: 50
+  b:
+    action: `+order.second+`
+    route-rule: `+"PathPrefix(`/x`)"+`
+    priority: 50
+`)
+
+			// Each request builds the routes anew, from a fresh walk of the map
+			for i := range 20 {
+				res, _ := doHttpRequest(newHTTPRequest("GET", "http://example.com/x"), nil)
+				require.Equal(t, order.want, res.StatusCode, "request %d to /x should be handled by rule a, %s", i, order.first)
+			}
+		})
+	}
+}
+
 func TestServerDefaultProvider(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
@@ -2736,4 +2944,152 @@ func TestLoggerBoundsRequestValues(t *testing.T) {
 		assert.LessOrEqual(len(v), maxLoggedURILen+len("...[truncated 99999 bytes]"), "%s field should be bounded", field)
 		assert.Contains(v, "...[truncated ", "%s field should say it was cut", field)
 	}
+}
+
+func TestLoggerBoundsHandlerValues(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["login"] = &Rule{Action: "login", RouteRule: "Path(`/_oauth/login`)", Priority: 1, AuthRule: "True()"}
+	config.Rules["logout"] = &Rule{Action: "logout", RouteRule: "Path(`/_oauth/logout`)", Priority: 1, AuthRule: "True()"}
+
+	nonce := "12345678901234567890123456789012"
+	server, serverURL := NewOAuthServer(t, DeriveFlowParams(config.secretBytes, nonce).PKCEVerifier)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/token"}
+	config.Providers.Google.UserURL = &url.URL{Scheme: serverURL.Scheme, Host: serverURL.Host, Path: "/userinfo"}
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+	log.SetLevel(logrus.DebugLevel)
+
+	// RootHandler refuses an X-Forwarded-Uri past maxForwardedURILen, so a
+	// longer query only arrives on a request made to the gateway itself,
+	// which is routed on its own URL
+	direct := func(target string) *http.Request {
+		req := newHTTPRequest("GET", target)
+		req.Header.Del("X-Forwarded-Uri")
+		return req
+	}
+
+	// Every message and field of what the request logged is bounded, and the
+	// given fields, which held a 10 KiB value, say that they were cut, at
+	// the end as logValue does or at the start as logValueTail does
+	bound := maxLoggedURILen + len("Invalid redirect in logout: ") + len("...[truncated 99999 bytes]")
+	assertBounded := func(what string, cut ...string) {
+		t.Helper()
+		entries := hook.AllEntries()
+		hook.Reset()
+		require.NotEmpty(t, entries, what)
+		fields := map[string]string{}
+		for _, e := range entries {
+			assert.LessOrEqual(len(e.Message), bound, "%s: message %.80q should be bounded", what, e.Message)
+			for k, v := range e.Data {
+				s := fmt.Sprint(v)
+				assert.LessOrEqual(len(s), bound, "%s: field %s should be bounded", what, k)
+				fields[k] += s
+			}
+		}
+		for _, k := range cut {
+			assert.Contains(fields[k], "[truncated ", "%s: field %s should say it was cut", what, k)
+		}
+	}
+	long := strings.Repeat("x", 10<<10)
+
+	// A 10 KiB redirect whose port the parser refuses, quoting it in its error
+	for _, path := range []string{"/_oauth/login", "/_oauth/logout"} {
+		res, _ := doHttpRequest(direct("http://example.com"+path+"?redirect="+url.QueryEscape("http://example.com:"+long)), nil)
+		assert.Equal(400, res.StatusCode, path)
+		assertBounded(path, "received_redirect")
+	}
+
+	// A 10 KiB state, carrying a redirect to another host, or a provider
+	state := MakeState("http://evil.example/"+long, &config.Providers.Google, nonce)
+	req := direct("http://example.com/_oauth?state=" + url.QueryEscape(state))
+	res, _ := doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(401, res.StatusCode)
+	assertBounded("callback with a long redirect", "received_redirect")
+
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(stateToken(nonce)+":"+long+":http://example.com/"))
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(401, res.StatusCode)
+	assertBounded("callback with a long provider", "provider", "error")
+
+	// A 10 KiB error parameter, as from the provider
+	state = MakeState("http://example.com/", &config.Providers.Google, nonce)
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&error=" + long)
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(500, res.StatusCode)
+	assertBounded("callback with a long provider error", "provider_error")
+
+	// A 10 KiB state carrying a valid redirect, which goes into the login URL
+	// of the retry, and into the redirect field of a completed login
+	state = MakeState("http://example.com/"+long, &config.Providers.Google, nonce)
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&error=login_required")
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(303, res.StatusCode)
+	assertBounded("callback retried without prompt", "login_url")
+
+	req = direct("http://example.com/_oauth?state=" + url.QueryEscape(state) + "&code=c")
+	res, _ = doHttpRequest(req, MakeCSRFCookie(req, nonce))
+	assert.Equal(303, res.StatusCode)
+	assertBounded("completed callback", "redirect")
+
+	// A 10 KiB X-Forwarded-For whose right-most entry is not an address,
+	// quoted in the error, and one padded before a trusted address, logged
+	// as the authenticated address
+	req = newHTTPRequest("GET", "http://example.com/x")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1, "+long)
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode)
+	assertBounded("an invalid forwarded address", "error", "source_ip")
+
+	req = newHTTPRequest("GET", "http://example.com/x")
+	req.Header.Set("X-Forwarded-For", strings.Repeat("10.0.0.1, ", 1<<10)+"127.0.0.2")
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode)
+	assertBounded("a padded trusted address", "addr", "source_ip")
+
+	// The userinfo of a refused user, from an auth cookie whose email is
+	// 10 KiB
+	config.Rules["admin"] = &Rule{Action: "auth", RouteRule: "PathPrefix(`/admin`)", Priority: 100, AuthRule: "In(`email`, `admin@example.com`)"}
+	req = newHTTPRequest("GET", "http://example.com/admin")
+	c, err := MakeCookie(req, m{"email": long + "@example.com"})
+	require.NoError(t, err)
+	res, _ = doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode)
+	assertBounded("a refused user", "userinfo")
+
+	// A 7 KiB forwarded URI, within maxForwardedURILen, whose port the
+	// parser refuses, quoting it in its error
+	req = newHTTPRequest("GET", "http://example.com/")
+	req.Header.Set("X-Forwarded-Uri", "http://h:"+strings.Repeat("x", 7<<10))
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(400, res.StatusCode)
+	assertBounded("an unparseable forwarded URI", "error", "uri")
+
+	// The cookie names s.logger lists stop at the bound, and count the rest
+	req = newHTTPRequest("GET", "http://example.com/x")
+	for i := range 100 {
+		req.AddCookie(&http.Cookie{Name: fmt.Sprintf("c%03d_%s", i, strings.Repeat("n", 100)), Value: "v"})
+	}
+	names := cookieNames(req)
+	listed := names[:len(names)-1]
+	assert.LessOrEqual(len(strings.Join(listed, ", ")), maxLoggedURILen)
+	assert.Equal(fmt.Sprintf("...[%d more]", 100-len(listed)), names[len(names)-1])
+	assert.Equal(fmt.Sprintf("c%03d_%s", len(listed)-1, strings.Repeat("n", 100)), listed[len(listed)-1],
+		"the names should be listed in order up to the bound")
+
+	// however short they are, separators counted
+	req = newHTTPRequest("GET", "http://example.com/x")
+	for range 2900 {
+		req.AddCookie(&http.Cookie{Name: "c", Value: "v"})
+	}
+	names = cookieNames(req)
+	listed = names[:len(names)-1]
+	assert.LessOrEqual(len(strings.Join(listed, ", ")), maxLoggedURILen)
+	assert.LessOrEqual(len(fmt.Sprint(names)), maxLoggedURILen+len(" ...[9999 more]"))
+	assert.Equal(fmt.Sprintf("...[%d more]", 2900-len(listed)), names[len(names)-1])
+
+	NewServer().logger(req, "Test", "none", "Testing")
+	assertBounded("many short cookie names")
 }
