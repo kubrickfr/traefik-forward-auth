@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -147,10 +149,29 @@ func TestGenericOAuthGetUser(t *testing.T) {
 }
 
 func TestGenericOAuthExchangeCodeFailures(t *testing.T) {
-	// The oauth2 library checks the status itself, and echoes the body of an
-	// error response in its error, so only a bounded body and the client
-	// timeout are checked here
 	assertCallFails(t, []providerFailure{
+		{
+			name:    "error status",
+			handler: serveStatus(400, `{"error":"invalid_grant","error_description":"secret-detail"}`),
+			wantErr: "token endpoint returned HTTP 400 (invalid_grant)",
+		},
+		{
+			name:    "error status without a JSON body",
+			handler: serveStatus(502, `<html>secret-detail</html>`),
+			wantErr: "token endpoint returned HTTP 502",
+		},
+		{
+			// Some servers report errors with a 2xx status
+			name:    "error code with a 2xx status",
+			handler: serveStatus(200, `{"error":"access_denied","error_description":"secret-detail"}`),
+			wantErr: "token endpoint returned HTTP 200 (access_denied)",
+		},
+		{
+			// Free text in the error code is dropped like the description
+			name:    "error code that is not a code",
+			handler: serveStatus(400, `{"error":"no such user secret-detail"}`),
+			wantErr: "token endpoint returned HTTP 400",
+		},
 		{
 			name:    "oversized body",
 			handler: serveOversized("access_token"),
@@ -215,4 +236,54 @@ func TestGenericOAuthGetUserFailures(t *testing.T) {
 		_, err := p.GetUser("123456789")
 		return err
 	})
+}
+
+func TestGenericOAuthGetUserErrorOmitsQueryToken(t *testing.T) {
+	const token = "secret-access-token"
+
+	for _, tc := range []struct {
+		name    string
+		userURL func(t *testing.T) string
+	}{
+		{
+			name: "stalled",
+			userURL: func(t *testing.T) string {
+				shortenClientTimeout(t)
+				u := newProviderServer(t, func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, token, r.URL.Query().Get("access_token"), "token should be sent in the query")
+					serveStalled(w, r)
+				})
+				return u.JoinPath("/userinfo").String()
+			},
+		},
+		{
+			name: "refused",
+			userURL: func(t *testing.T) string {
+				// Nothing listens on the port of a closed server
+				server := httptest.NewServer(http.NotFoundHandler())
+				server.Close()
+				return server.URL + "/userinfo"
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := GenericOAuth{
+				AuthURL:      "https://provider.com/oauth2/auth",
+				TokenURL:     "https://provider.com/oauth2/token",
+				UserURL:      tc.userURL(t),
+				ClientID:     "idtest",
+				ClientSecret: "sectest",
+				TokenStyle:   "query",
+			}
+			if err := p.Setup(); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := p.GetUser(token)
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "user info request failed: ")
+				assert.NotContains(t, err.Error(), token, "error should not carry the request URL")
+			}
+		})
+	}
 }

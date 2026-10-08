@@ -3,11 +3,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
-	// "net/url"
 
 	"golang.org/x/oauth2"
 )
@@ -114,5 +114,47 @@ func (p *OAuthProvider) OAuthExchangeCode(redirectURI, code string) (*oauth2.Tok
 	// The oauth2 library checks the status and bounds the body itself.
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
-	return config.Exchange(ctx, code)
+	token, err := config.Exchange(ctx, code)
+	if err != nil {
+		return nil, sanitizeRetrieveError(err)
+	}
+	return token, nil
+}
+
+// sanitizeRetrieveError replaces the error the oauth2 library returns for a
+// failed token response, which the callback logs, with one that keeps only the
+// HTTP status and the RFC 6749 error code. The library's own message includes
+// the error description, or else the raw response body, either of which may
+// carry tokens or details about the user. Other errors pass through.
+func sanitizeRetrieveError(err error) error {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) {
+		return err
+	}
+
+	msg := "token endpoint returned an error"
+	if re.Response != nil {
+		msg = fmt.Sprintf("token endpoint returned HTTP %d", re.Response.StatusCode)
+	}
+	if isErrorCode(re.ErrorCode) {
+		msg += fmt.Sprintf(" (%s)", re.ErrorCode)
+	}
+	return errors.New(msg)
+}
+
+// isErrorCode reports whether s looks like an OAuth error code such as
+// "invalid_grant". RFC 6749 allows any printable ASCII in the error parameter,
+// but every registered code is a short identifier, and a provider that puts
+// free text there is treated like one that sends a description.
+func isErrorCode(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
