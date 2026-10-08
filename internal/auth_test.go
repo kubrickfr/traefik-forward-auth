@@ -343,6 +343,36 @@ func TestAuthClearCookie(t *testing.T) {
 	assert.Equal(made.Domain, ClearCookie(r).Domain)
 }
 
+func TestAuthClearLegacyCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Scoped to the request host without its port, IPv6 literals included
+	for host, want := range map[string]string{
+		"app.example.com":      "app.example.com",
+		"app.example.com:8443": "app.example.com",
+		"[::1]:4181":           "::1",
+		"[::1]":                "::1",
+	} {
+		r, _ := http.NewRequest("GET", "http://example.com", nil)
+		r.Host = host
+
+		c := clearLegacyCookie(r)
+		if assert.NotNil(c, "host: %s", host) {
+			assert.Equal(config.CookieName, c.Name)
+			assert.Equal("", c.Value)
+			assert.Equal(want, c.Domain, "host: %s", host)
+			assert.True(c.Expires.Before(time.Now()), "legacy cookie should be cleared")
+		}
+	}
+
+	// Nothing to clear when a cookie domain matches, the cookie set then has
+	// not changed
+	config.CookieDomains = []CookieDomain{"example.com"}
+	r, _ := http.NewRequest("GET", "http://app.example.com", nil)
+	assert.Nil(clearLegacyCookie(r))
+}
+
 func TestAuthValidateCSRFCookie(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

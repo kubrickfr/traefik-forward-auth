@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -164,6 +165,24 @@ func ClearCookie(r *http.Request) *http.Cookie {
 	}
 }
 
+// clearLegacyCookie clears the auth cookie that was issued before cookies
+// became host-only when no cookie domain matches, or returns nil if a cookie
+// domain matches.
+//
+// Such cookies were scoped with Domain set to the request host. Browsers keep
+// a domain cookie apart from a host-only one of the same name, so ClearCookie
+// alone leaves the old cookie valid until its lifetime runs out. This only
+// ever deletes, and exists only for the transition from those domain-scoped
+// cookies; when a cookie domain matches, the cookie set has not changed.
+func clearLegacyCookie(r *http.Request) *http.Cookie {
+	if cookieDomain(r.Host) != "" {
+		return nil
+	}
+	c := ClearCookie(r)
+	c.Domain = stripPort(r.Host)
+	return c
+}
+
 func buildCSRFCookieName(nonce string) string {
 	return config.CSRFCookieName + "_" + nonce[:6]
 }
@@ -288,6 +307,17 @@ func csrfCookieDomain(r *http.Request) string {
 		return domain
 	}
 	return ""
+}
+
+// stripPort returns host without its port, coping with IPv6 literals
+func stripPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	if len(host) > 1 && host[0] == '[' && host[len(host)-1] == ']' {
+		return host[1 : len(host)-1]
+	}
+	return host
 }
 
 // Return matching cookie domain if exists

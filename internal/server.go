@@ -388,8 +388,11 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 		logger := s.logger(r, "Logout", "default", "Handling logout")
 		logger.Info("Logged out user")
 
-		// Clear cookie
+		// Clear cookie, and the one an older version may have scoped to the host
 		http.SetCookie(w, ClearCookie(r))
+		if legacy := clearLegacyCookie(r); legacy != nil {
+			http.SetCookie(w, legacy)
+		}
 
 		// Calculate and validate redirect
 		redirect := r.URL.Query().Get("redirect")

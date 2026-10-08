@@ -622,6 +622,47 @@ func TestServerLogout(t *testing.T) {
 
 }
 
+func TestServerLogoutClearsLegacyCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["logout"] = &Rule{
+		Action:    "logout",
+		RouteRule: "Path(`/_oauth/logout`)",
+		Priority:  1,
+		AuthRule:  "True()",
+	}
+
+	clearedAuthCookies := func(res *http.Response) []string {
+		var domains []string
+		for _, c := range res.Cookies() {
+			if c.Name != config.CookieName {
+				continue
+			}
+			assert.Equal("", c.Value, "auth cookie should be cleared")
+			assert.True(c.Expires.Before(time.Now()), "auth cookie should have expired")
+			domains = append(domains, c.Domain)
+		}
+		return domains
+	}
+
+	// Overlay mode, no cookie domain matches: the host-only cookie is cleared,
+	// and so is the one older versions scoped to the request host
+	req := newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
+	res, _ := doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	assert.ElementsMatch([]string{"", "app.example.com"}, clearedAuthCookies(res),
+		"logout should clear both the host-only and the legacy domain cookie")
+
+	// A matching cookie domain: only the domain-scoped cookie, which is what
+	// was always issued in that case
+	config.CookieDomains = []CookieDomain{"example.com"}
+	req = newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
+	res, _ = doHttpRequest(req, nil)
+	require.Equal(t, 307, res.StatusCode, "should return a 307")
+	assert.Equal([]string{"example.com"}, clearedAuthCookies(res),
+		"logout should only clear the cookie domain's cookie when one matches")
+}
+
 func TestServerDefaultAction(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
