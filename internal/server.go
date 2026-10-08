@@ -113,6 +113,17 @@ type pathView struct {
 // default rule: that is on purpose, since an escaped "?" in a path is rare,
 // and which rule /img/a deserves is not for the gateway to guess.
 //
+// Letter case is one more: ASP.NET Core, IIS, and file systems such as those
+// of Windows and, by default, macOS serve "/ADMIN/x" as /admin/x, while the
+// muxer's Path and PathPrefix are case-sensitive, so with an allow rule on
+// PathPrefix(`/`) and an auth rule on PathPrefix(`/admin`), "/ADMIN/x" is
+// allowed. The lowercase reading has a cost: a rule written with capitals,
+// such as PathPrefix(`/Account/Login`), matches "/Account/Login" while the
+// lowercase "/account/login" does not, and the request is refused unless both
+// select the same rule. A rule meant to match regardless of case says so, as
+// in PathRegexp(`(?i)^/account/login`), and is then safe on either kind of
+// backend.
+//
 // The readings start from the path as forwarded, and apply, in any order:
 //   - decoding, which turns every valid %XX escape into its byte and leaves
 //     any other "%" as it is, as lenient decoders do, and reads "\" as "/"
@@ -123,7 +134,13 @@ type pathView struct {
 //     decoded form too;
 //   - merging slashes, on every form likewise;
 //   - truncating at the first "?", "#" or NUL, on decoded forms, which also
-//     hold any that the path as forwarded carries literally.
+//     hold any that the path as forwarded carries literally;
+//   - lowercasing, on decoded forms only, so that the path as forwarded,
+//     whose %2f and %2F the muxer tells apart, keeps its case, which decoding
+//     already accounts for. strings.ToLower lowercases non-ASCII letters as
+//     well, and turns invalid UTF-8 into U+FFFD, which can only add readings;
+//     Unicode case folding beyond that, overlong UTF-8 and Unicode
+//     normalisation are out of scope.
 //
 // Each reading has been decoded at least once, the first time being the
 // decoding the parser did, and at most 1+maxExtraDecodes times, and none is
@@ -160,6 +177,7 @@ func backendPathViews(r *http.Request) ([]pathView, bool) {
 			addCut(rd, mergeSlashes(rd.path), "merge-slashes")
 			if decodes > 0 {
 				addCut(rd, truncatePath(rd.path), "truncate")
+				addCut(rd, lowercase(rd.path), "lowercase")
 			}
 		}
 
@@ -264,6 +282,33 @@ func truncatePath(path string) string {
 		return path[:i]
 	}
 	return path
+}
+
+// lowercase lowercases path with strings.ToLower, but leaves any valid %XX
+// escape it still holds as it is: decoding treats %2f and %2F alike, so
+// lowercasing them would only add readings that decode to the same paths.
+func lowercase(path string) string {
+	if !strings.Contains(path, "%") {
+		return strings.ToLower(path)
+	}
+
+	var b strings.Builder
+	b.Grow(len(path))
+	start := 0
+	for i := 0; i+2 < len(path); i++ {
+		if path[i] != '%' {
+			continue
+		}
+		if _, err := url.PathUnescape(path[i : i+3]); err != nil {
+			continue
+		}
+		b.WriteString(strings.ToLower(path[start:i]))
+		b.WriteString(path[i : i+3])
+		start = i + 3
+		i += 2
+	}
+	b.WriteString(strings.ToLower(path[start:]))
+	return b.String()
 }
 
 // hasDotSegment reports whether path, one of the readings backendPathViews

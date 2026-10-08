@@ -331,7 +331,7 @@ func TestServerRootHandlerDecodedViewKeepsSubDelims(t *testing.T) {
 	initTestConfig()
 	config.Rules["wiki"] = &Rule{
 		Action:    "allow",
-		RouteRule: "Path(`/wiki/Foo_(bar)`)",
+		RouteRule: "Path(`/wiki/foo_(bar)`)",
 		Priority:  100,
 		AuthRule:  "True()",
 	}
@@ -343,12 +343,12 @@ func TestServerRootHandlerDecodedViewKeepsSubDelims(t *testing.T) {
 		return res.StatusCode
 	}
 
-	// Both views route on "/wiki/Foo_(bar)"
-	assert.Equal(200, statusFor("/wiki/Foo_(bar)"), "literal parentheses should be allowed")
+	// Both views route on "/wiki/foo_(bar)"
+	assert.Equal(200, statusFor("/wiki/foo_(bar)"), "literal parentheses should be allowed")
 
 	// The gateway keeps %28 and %29 and falls to the default auth rule, while
-	// a backend that decodes the path serves /wiki/Foo_(bar)
-	assert.Equal(400, statusFor("/wiki/Foo_%28bar%29"), "escaped parentheses should be rejected")
+	// a backend that decodes the path serves /wiki/foo_(bar)
+	assert.Equal(400, statusFor("/wiki/foo_%28bar%29"), "escaped parentheses should be rejected")
 }
 
 func TestBackendPathViews(t *testing.T) {
@@ -409,6 +409,19 @@ func TestBackendPathViews(t *testing.T) {
 		{"/a%23b%00c", []reading{
 			{"decode", "/a#b\x00c"},
 			{"decode,truncate", "/a"},
+		}},
+		// Lowercased once decoded, the escapes of the path as forwarded
+		// never are
+		{"/A%2Fb", []reading{
+			{"decode", "/A/b"},
+			{"decode,lowercase", "/a/b"},
+		}},
+		// An escape still to be decoded keeps its case
+		{"/A%252Fb", []reading{
+			{"decode", "/A%2Fb"},
+			{"decode,lowercase", "/a%2Fb"},
+			{"decode,decode", "/A/b"},
+			{"decode,lowercase,decode", "/a/b"},
 		}},
 		// Reached by cutting at either level, and by truncating then
 		// cutting, "/a" is listed once
@@ -596,6 +609,85 @@ func TestServerRootHandlerRejectsTruncatedReadings(t *testing.T) {
 	// A false positive, on purpose: truncated, it reads "/img/a", which
 	// selects the default auth rule
 	assert.Equal(400, statusFor("/img/a%3Fb.png"), "/img/a%%3Fb.png should be rejected")
+}
+
+func TestServerRootHandlerRejectsCaseVariants(t *testing.T) {
+	assert := assert.New(t)
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	initTestConfig()
+	config.Rules["all"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	config.Rules["admin"] = &Rule{
+		Action:    "auth",
+		RouteRule: "PathPrefix(`/admin`)",
+		Priority:  200,
+		AuthRule:  "True()",
+	}
+
+	assert.Equal(200, statusFor("/pub/X"), "/pub/X should be allowed")
+	code := statusFor("/admin/x")
+	assert.True(300 <= code && code < 400, "/admin/x should be redirected to login, got %d", code)
+
+	// Allowed by PathPrefix(`/`), while a case-insensitive backend serves
+	// /admin/x
+	for _, uri := range []string{"/ADMIN/x", "/Admin/x"} {
+		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
+	}
+
+	// Under PathPrefix(`/public`) in either case
+	initTestConfig()
+	config.Rules["public"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/public`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	assert.Equal(200, statusFor("/public/UPPER.PNG"), "/public/UPPER.PNG should be allowed")
+}
+
+func TestServerRootHandlerCapitalisedRules(t *testing.T) {
+	assert := assert.New(t)
+
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	// The cost of the lowercase reading: a request matching a rule written
+	// with capitals is refused, as "/account/login" selects the default rule
+	initTestConfig()
+	config.Rules["login"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/Account/Login`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	assert.Equal(400, statusFor("/Account/Login"), "/Account/Login should be rejected")
+
+	// A rule that matches regardless of case selects the same rule for both
+	initTestConfig()
+	config.Rules["login"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathRegexp(`(?i)^/account/login`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+	for _, uri := range []string{"/Account/Login", "/account/login", "/ACCOUNT/LOGIN"} {
+		assert.Equal(200, statusFor(uri), "%q should be allowed", uri)
+	}
 }
 
 func TestServerAuthHandlerInvalid(t *testing.T) {
