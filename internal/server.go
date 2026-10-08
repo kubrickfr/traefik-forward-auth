@@ -1037,14 +1037,17 @@ func redactedURI(uri string) string {
 // omitted: the auth cookie is a bearer credential and the CSRF cookie is a live
 // login nonce, neither of which belongs in a log.
 //
-// The list is bounded as well: past maxLoggedURILen bytes of names, the rest
-// are left out, and counted in a last entry, "...[N more]".
+// The list is bounded as well: once the names, each counted with the two
+// bytes of a separator such as ", ", come to more than maxLoggedURILen
+// bytes, the rest are left out, and counted in a last entry, "...[N more]".
+// Counting the separators bounds a list of many short names as well as one
+// of a few long ones.
 func cookieNames(r *http.Request) []string {
 	cookies := r.Cookies()
 	names := make([]string, 0, len(cookies))
 	total := 0
 	for i, c := range cookies {
-		if total += len(c.Name); total > maxLoggedURILen {
+		if total += len(c.Name) + 2; total > maxLoggedURILen {
 			return append(names, fmt.Sprintf("...[%d more]", len(cookies)-i))
 		}
 		names = append(names, c.Name)

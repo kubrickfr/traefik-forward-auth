@@ -2972,7 +2972,8 @@ func TestLoggerBoundsHandlerValues(t *testing.T) {
 	}
 
 	// Every message and field of what the request logged is bounded, and the
-	// given fields, which held a 10 KiB value, say that they were cut
+	// given fields, which held a 10 KiB value, say that they were cut, at
+	// the end as logValue does or at the start as logValueTail does
 	bound := maxLoggedURILen + len("Invalid redirect in logout: ") + len("...[truncated 99999 bytes]")
 	assertBounded := func(what string, cut ...string) {
 		t.Helper()
@@ -2989,7 +2990,7 @@ func TestLoggerBoundsHandlerValues(t *testing.T) {
 			}
 		}
 		for _, k := range cut {
-			assert.Contains(fields[k], "...[truncated ", "%s: field %s should say it was cut", what, k)
+			assert.Contains(fields[k], "[truncated ", "%s: field %s should say it was cut", what, k)
 		}
 	}
 	long := strings.Repeat("x", 10<<10)
@@ -3033,6 +3034,39 @@ func TestLoggerBoundsHandlerValues(t *testing.T) {
 	assert.Equal(303, res.StatusCode)
 	assertBounded("completed callback", "redirect")
 
+	// A 10 KiB X-Forwarded-For whose right-most entry is not an address,
+	// quoted in the error, and one padded before a trusted address, logged
+	// as the authenticated address
+	req = newHTTPRequest("GET", "http://example.com/x")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1, "+long)
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(303, res.StatusCode)
+	assertBounded("an invalid forwarded address", "error", "source_ip")
+
+	req = newHTTPRequest("GET", "http://example.com/x")
+	req.Header.Set("X-Forwarded-For", strings.Repeat("10.0.0.1, ", 1<<10)+"127.0.0.2")
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode)
+	assertBounded("a padded trusted address", "addr", "source_ip")
+
+	// The userinfo of a refused user, from an auth cookie whose email is
+	// 10 KiB
+	config.Rules["admin"] = &Rule{Action: "auth", RouteRule: "PathPrefix(`/admin`)", Priority: 100, AuthRule: "In(`email`, `admin@example.com`)"}
+	req = newHTTPRequest("GET", "http://example.com/admin")
+	c, err := MakeCookie(req, m{"email": long + "@example.com"})
+	require.NoError(t, err)
+	res, _ = doHttpRequest(req, c)
+	assert.Equal(401, res.StatusCode)
+	assertBounded("a refused user", "userinfo")
+
+	// A 7 KiB forwarded URI, within maxForwardedURILen, whose port the
+	// parser refuses, quoting it in its error
+	req = newHTTPRequest("GET", "http://example.com/")
+	req.Header.Set("X-Forwarded-Uri", "http://h:"+strings.Repeat("x", 7<<10))
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(400, res.StatusCode)
+	assertBounded("an unparseable forwarded URI", "error", "uri")
+
 	// The cookie names s.logger lists stop at the bound, and count the rest
 	req = newHTTPRequest("GET", "http://example.com/x")
 	for i := range 100 {
@@ -3040,8 +3074,22 @@ func TestLoggerBoundsHandlerValues(t *testing.T) {
 	}
 	names := cookieNames(req)
 	listed := names[:len(names)-1]
-	assert.LessOrEqual(len(strings.Join(listed, "")), maxLoggedURILen)
+	assert.LessOrEqual(len(strings.Join(listed, ", ")), maxLoggedURILen)
 	assert.Equal(fmt.Sprintf("...[%d more]", 100-len(listed)), names[len(names)-1])
 	assert.Equal(fmt.Sprintf("c%03d_%s", len(listed)-1, strings.Repeat("n", 100)), listed[len(listed)-1],
 		"the names should be listed in order up to the bound")
+
+	// however short they are, separators counted
+	req = newHTTPRequest("GET", "http://example.com/x")
+	for range 2900 {
+		req.AddCookie(&http.Cookie{Name: "c", Value: "v"})
+	}
+	names = cookieNames(req)
+	listed = names[:len(names)-1]
+	assert.LessOrEqual(len(strings.Join(listed, ", ")), maxLoggedURILen)
+	assert.LessOrEqual(len(fmt.Sprint(names)), maxLoggedURILen+len(" ...[9999 more]"))
+	assert.Equal(fmt.Sprintf("...[%d more]", 2900-len(listed)), names[len(names)-1])
+
+	NewServer().logger(req, "Test", "none", "Testing")
+	assertBounded("many short cookie names")
 }
