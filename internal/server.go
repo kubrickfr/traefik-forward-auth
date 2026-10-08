@@ -116,8 +116,10 @@ func getCookiesByName(r *http.Request, name string) []*http.Cookie {
 
 func GetUserinfoFromCookie(r *http.Request) any {
 	// Check all cookies in case there are conflicting cookies
-	// (e.g. conflicting cookie from parent domain for "auth host mode")
-	cookies := getCookiesByName(r, config.CookieName)
+	// (e.g. conflicting cookie from parent domain for "auth host mode").
+	// Only the name issued for this request counts: where it carries the
+	// __Host- prefix, a cookie planted under the plain name is ignored.
+	cookies := getCookiesByName(r, authCookieName(r))
 
 	for _, c := range cookies {
 		object, err := token.VerifyToken(c.Value, config.secretBytes)
@@ -397,9 +399,10 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 		logger := s.logger(r, "Logout", "default", "Handling logout")
 		logger.Info("Logged out user")
 
-		// Clear cookie, and the one an older version may have scoped to the host
+		// Clear cookie, and the ones older versions may have set under another
+		// name or scope
 		http.SetCookie(w, ClearCookie(r))
-		if legacy := clearLegacyCookie(r); legacy != nil {
+		for _, legacy := range clearLegacyCookie(r) {
 			http.SetCookie(w, legacy)
 		}
 
@@ -443,7 +446,7 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 
 	// Purge accumulated CSRF cookies once past the threshold
 	csrfCookies := lo.Filter(r.Cookies(), func(c *http.Cookie, _ int) bool {
-		return isCSRFCookie(c.Name)
+		return isCSRFCookie(r, c.Name)
 	})
 	if len(csrfCookies) > maxCSRFCookies {
 		for _, v := range csrfCookies {

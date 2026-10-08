@@ -310,7 +310,7 @@ func TestAuthMakeCookie(t *testing.T) {
 
 	c, err := MakeCookie(r, "test@example.com")
 	assert.NoError(err)
-	assert.Equal("_forward_auth", c.Name)
+	assert.Equal("__Host-_forward_auth", c.Name, "a secure host-only cookie should carry the __Host- prefix")
 	parts := strings.Split(c.Value, ".")
 	assert.Len(parts, 3, "cookie should be 3 parts")
 	_, err = token.VerifyToken(c.Value, config.secretBytes)
@@ -327,6 +327,7 @@ func TestAuthMakeCookie(t *testing.T) {
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c, err = MakeCookie(r, "test@example.com")
 	assert.NoError(err)
+	assert.Equal("_forward_auth", c.Name, "a domain cookie cannot carry the __Host- prefix")
 	assert.Equal("example.com", c.Domain, "cookie should be scoped to the matching cookie domain")
 	config.CookieDomains = nil
 
@@ -338,6 +339,101 @@ func TestAuthMakeCookie(t *testing.T) {
 	assert.False(c.Secure)
 }
 
+// assertHostPrefixRules checks that a cookie named with the __Host- prefix
+// goes out the way browsers require, or they refuse to store it: Secure, with
+// Path=/ and without a Domain attribute
+func assertHostPrefixRules(t *testing.T, c *http.Cookie) {
+	t.Helper()
+	if !strings.HasPrefix(c.Name, hostCookiePrefix) {
+		return
+	}
+	header := c.String()
+	assert.Contains(t, header, "; Secure", "a __Host- cookie must be Secure")
+	assert.Contains(t, header, "; Path=/;", "a __Host- cookie must have Path=/")
+	assert.NotContains(t, header, "Domain=", "a __Host- cookie must not have a Domain attribute")
+}
+
+func TestAuthCookieName(t *testing.T) {
+	example := []CookieDomain{"example.com"}
+	cases := []struct {
+		name          string
+		host          string
+		insecure      bool
+		cookieName    string
+		cookieDomains []CookieDomain
+		wantName      string
+		wantDomain    string
+	}{
+		{name: "overlay mode", host: "app.example.com", wantName: "__Host-_forward_auth"},
+		{name: "overlay mode, with a port", host: "app.example.com:8443", wantName: "__Host-_forward_auth"},
+		{name: "insecure cookie", host: "app.example.com", insecure: true, wantName: "_forward_auth"},
+		{name: "matching cookie domain", host: "app.example.com", cookieDomains: example, wantName: "_forward_auth", wantDomain: "example.com"},
+		{name: "matching cookie domain, with a port", host: "app.example.com:8443", cookieDomains: example, wantName: "_forward_auth", wantDomain: "example.com"},
+		{name: "cookie domain not matching", host: "other.org", cookieDomains: example, wantName: "__Host-_forward_auth"},
+		{name: "custom name", host: "app.example.com", cookieName: "custom", wantName: "__Host-custom"},
+		{name: "custom name, insecure cookie", host: "app.example.com", cookieName: "custom", insecure: true, wantName: "custom"},
+		// An IPv6 literal never matches a cookie domain
+		{name: "IPv6 literal", host: "[2001:db8::1]:443", cookieDomains: example, wantName: "__Host-_forward_auth"},
+		// Nor does a fully qualified name with its trailing dot
+		{name: "trailing dot", host: "app.example.com.", cookieDomains: example, wantName: "__Host-_forward_auth"},
+	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			initTestConfig()
+			config.InsecureCookie = cc.insecure
+			config.CookieDomains = cc.cookieDomains
+			if cc.cookieName != "" {
+				config.CookieName = cc.cookieName
+			}
+
+			r := httptest.NewRequest("GET", "http://example.com/", nil)
+			r.Host = cc.host
+
+			made, err := MakeCookie(r, "test@example.com")
+			require.NoError(t, err)
+			for _, c := range []*http.Cookie{made, ClearCookie(r)} {
+				assert.Equal(cc.wantName, c.Name)
+				assert.Equal(cc.wantDomain, c.Domain)
+				assert.Equal("/", c.Path)
+				assert.Equal(!cc.insecure, c.Secure)
+				assertHostPrefixRules(t, c)
+			}
+		})
+	}
+}
+
+func TestAuthCookieRoundTrip(t *testing.T) {
+	cases := []struct {
+		name          string
+		insecure      bool
+		cookieDomains []CookieDomain
+	}{
+		{name: "overlay mode"},
+		{name: "insecure cookie", insecure: true},
+		{name: "matching cookie domain", cookieDomains: []CookieDomain{"example.com"}},
+	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			initTestConfig()
+			config.InsecureCookie = cc.insecure
+			config.CookieDomains = cc.cookieDomains
+
+			// What MakeCookie issues for a host is what GetUserinfoFromCookie
+			// reads back on it
+			r := httptest.NewRequest("GET", "http://app.example.com/", nil)
+			c, err := MakeCookie(r, m{"email": "test@example.com"})
+			require.NoError(t, err)
+			r.AddCookie(c)
+
+			userinfo := GetUserinfoFromCookie(r)
+			require.NotNil(t, userinfo, "cookie %s should be read back", c.Name)
+			email, _ := token.GetPathStr(userinfo, "email")
+			assert.Equal(t, "test@example.com", email)
+		})
+	}
+}
+
 func TestAuthMakeCSRFCookie(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
@@ -347,7 +443,7 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 
 	// No cookie domain or auth url
 	c := MakeCSRFCookie(r, "12345678901234567890123456789012")
-	assert.Equal("_forward_auth_csrf_123456", c.Name)
+	assert.Equal("__Host-_forward_auth_csrf_123456", c.Name, "a secure host-only csrf cookie should carry the __Host- prefix")
 	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 	// Must stay "lax" so that the cookie survives the cross-site redirect back
 	// from the provider
@@ -356,15 +452,86 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	// With cookie domain but no auth url
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12222278901234567890123456789012")
-	assert.Equal("_forward_auth_csrf_122222", c.Name)
+	assert.Equal("__Host-_forward_auth_csrf_122222", c.Name)
 	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 
 	// With cookie domain and auth url
 	config.AuthHost = []string{"auth.example.com"}
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12333378901234567890123456789012")
-	assert.Equal("_forward_auth_csrf_123333", c.Name)
+	assert.Equal("_forward_auth_csrf_123333", c.Name, "a domain csrf cookie cannot carry the __Host- prefix")
 	assert.Equal("example.com", c.Domain, "csrf cookie should be scoped to the cookie domain with auth host")
+}
+
+func TestCSRFCookieName(t *testing.T) {
+	const nonce = "12345678901234567890123456789012"
+	state := nonce + ":google:http://app.example.com/"
+	authHost := []string{"auth.example.com"}
+	example := []CookieDomain{"example.com"}
+
+	cases := []struct {
+		name           string
+		host           string
+		insecure       bool
+		csrfCookieName string
+		authHost       []string
+		cookieDomains  []CookieDomain
+		wantName       string
+		wantDomain     string
+	}{
+		{name: "overlay mode", host: "app.example.com", wantName: "__Host-_forward_auth_csrf_123456"},
+		{name: "insecure cookie", host: "app.example.com", insecure: true, wantName: "_forward_auth_csrf_123456"},
+		{name: "cookie domain without auth host", host: "app.example.com", cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
+		{name: "auth host mode", host: "app.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_123456", wantDomain: "example.com"},
+		// The callback looks the cookie up on the auth host, under the same name
+		{name: "auth host mode, on the auth host", host: "auth.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_123456", wantDomain: "example.com"},
+		{name: "auth host mode, other domain", host: "other.org", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
+		{name: "custom name", host: "app.example.com", csrfCookieName: "c", wantName: "__Host-c_123456"},
+		{name: "IPv6 literal", host: "[2001:db8::1]:443", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
+	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			initTestConfig()
+			config.InsecureCookie = cc.insecure
+			config.AuthHost = cc.authHost
+			config.CookieDomains = cc.cookieDomains
+			if cc.csrfCookieName != "" {
+				config.CSRFCookieName = cc.csrfCookieName
+			}
+
+			r := httptest.NewRequest("GET", "http://example.com/_oauth", nil)
+			r.Host = cc.host
+
+			made := MakeCSRFCookie(r, nonce)
+			for _, c := range []*http.Cookie{made, ClearCSRFCookie(r, made)} {
+				assert.Equal(cc.wantName, c.Name)
+				assert.Equal(cc.wantDomain, c.Domain)
+				assert.Equal("/", c.Path)
+				assert.Equal(!cc.insecure, c.Secure)
+				assertHostPrefixRules(t, c)
+			}
+
+			// The callback finds what the redirect made, and the purge counts it
+			r.AddCookie(made)
+			found, err := FindCSRFCookie(r, state)
+			if assert.NoError(err) {
+				assert.Equal(nonce, found.Value)
+			}
+			assert.True(isCSRFCookie(r, made.Name))
+		})
+	}
+
+	// Where the prefix applies, a csrf cookie planted under the plain name is
+	// neither found nor counted, and a longer suffix is not one of ours either
+	initTestConfig()
+	r := httptest.NewRequest("GET", "http://app.example.com/_oauth", nil)
+	plain := config.CSRFCookieName + "_" + nonce[:6]
+	assert.False(t, isCSRFCookie(r, plain), "a plain-named csrf cookie should not be counted")
+	assert.False(t, isCSRFCookie(r, csrfCookiePrefix(r)+nonce[:7]), "a 7-character suffix should not be counted")
+	r.AddCookie(&http.Cookie{Name: plain, Value: nonce})
+	_, err := FindCSRFCookie(r, state)
+	assert.ErrorIs(t, err, http.ErrNoCookie, "a plain-named csrf cookie should not be found")
 }
 
 func TestAuthClearCSRFCookie(t *testing.T) {
@@ -387,6 +554,16 @@ func TestAuthClearCSRFCookie(t *testing.T) {
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = ClearCSRFCookie(r, &http.Cookie{Name: "someCsrfCookie"})
 	assert.Equal("example.com", c.Domain, "csrf cookie should be cleared on the cookie domain with auth host")
+
+	// Clearing must keep the name and scope of what MakeCSRFCookie made, with
+	// or without auth host, or it clears nothing
+	for _, authHost := range [][]string{nil, {"auth.example.com"}} {
+		config.AuthHost = authHost
+		made := MakeCSRFCookie(r, "12345678901234567890123456789012")
+		c = ClearCSRFCookie(r, made)
+		assert.Equal(made.Name, c.Name, "auth host: %v", authHost)
+		assert.Equal(made.Domain, c.Domain, "auth host: %v", authHost)
+	}
 }
 
 func TestAuthClearCookie(t *testing.T) {
@@ -397,51 +574,75 @@ func TestAuthClearCookie(t *testing.T) {
 	r.Header.Add("X-Forwarded-Host", "app.example.com")
 
 	c := ClearCookie(r)
-	assert.Equal("_forward_auth", c.Name)
+	assert.Equal("__Host-_forward_auth", c.Name)
 	assert.Equal("", c.Value)
 	assert.Equal("/", c.Path)
 	assert.Equal(http.SameSiteLaxMode, c.SameSite)
 	assert.True(c.Expires.Before(time.Now()), "cleared cookie should have expired")
 
-	// Clearing must use the same scope as MakeCookie, or it clears nothing
+	// Clearing must use the same name and scope as MakeCookie, or it clears
+	// nothing
 	made, err := MakeCookie(r, "test@example.com")
 	assert.NoError(err)
+	assert.Equal(made.Name, c.Name)
 	assert.Equal(made.Domain, c.Domain)
 
 	config.CookieDomains = []CookieDomain{"example.com"}
 	made, err = MakeCookie(r, "test@example.com")
 	assert.NoError(err)
+	assert.Equal(made.Name, ClearCookie(r).Name)
 	assert.Equal(made.Domain, ClearCookie(r).Domain)
 }
 
 func TestAuthClearLegacyCookie(t *testing.T) {
-	assert := assert.New(t)
-	initTestConfig()
+	type scope struct{ name, domain string }
+	const plain = "_forward_auth"
 
-	// Scoped to the request host without its port, IPv6 literals included
-	for host, want := range map[string]string{
-		"app.example.com":      "app.example.com",
-		"app.example.com:8443": "app.example.com",
-		"[::1]:4181":           "::1",
-		"[::1]":                "::1",
-	} {
-		r, _ := http.NewRequest("GET", "http://example.com", nil)
-		r.Host = host
-
-		c := clearLegacyCookie(r)
-		if assert.NotNil(c, "host: %s", host) {
-			assert.Equal(config.CookieName, c.Name)
-			assert.Equal("", c.Value)
-			assert.Equal(want, c.Domain, "host: %s", host)
-			assert.True(c.Expires.Before(time.Now()), "legacy cookie should be cleared")
-		}
+	cases := []struct {
+		name          string
+		host          string
+		insecure      bool
+		cookieDomains []CookieDomain
+		want          []scope
+	}{
+		// Before host-only cookies, scoped to the request host without its
+		// port, and before the __Host- prefix, host-only
+		{name: "overlay mode", host: "app.example.com", want: []scope{{plain, "app.example.com"}, {plain, ""}}},
+		{name: "overlay mode, with a port", host: "app.example.com:8443", want: []scope{{plain, "app.example.com"}, {plain, ""}}},
+		// The plain host-only cookie is still the current one
+		{name: "insecure cookie", host: "app.example.com:8443", insecure: true, want: []scope{{plain, "app.example.com"}}},
+		// net/http drops an IPv6 Domain attribute, so older versions set the
+		// cookie host-only there
+		{name: "IPv6 literal", host: "[::1]:4181", want: []scope{{plain, ""}}},
+		{name: "IPv6 literal without a port", host: "[::1]", want: []scope{{plain, ""}}},
+		{name: "IPv6 literal, insecure cookie", host: "[::1]:4181", insecure: true},
+		// Nothing to clear when a cookie domain matches, the cookie issued
+		// then has not changed
+		{name: "matching cookie domain", host: "app.example.com", cookieDomains: []CookieDomain{"example.com"}},
 	}
+	for _, cc := range cases {
+		t.Run(cc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			initTestConfig()
+			config.InsecureCookie = cc.insecure
+			config.CookieDomains = cc.cookieDomains
 
-	// Nothing to clear when a cookie domain matches, the cookie set then has
-	// not changed
-	config.CookieDomains = []CookieDomain{"example.com"}
-	r, _ := http.NewRequest("GET", "http://app.example.com", nil)
-	assert.Nil(clearLegacyCookie(r))
+			r := httptest.NewRequest("GET", "http://example.com/", nil)
+			r.Host = cc.host
+
+			current := ClearCookie(r)
+			var got []scope
+			for _, c := range clearLegacyCookie(r) {
+				assert.Equal("", c.Value)
+				assert.True(c.Expires.Before(time.Now()), "legacy cookie should be cleared")
+				assert.NoError(c.Valid(), "legacy cookie should go out as is")
+				assert.False(c.Name == current.Name && c.Domain == current.Domain,
+					"legacy cookie should differ from the one ClearCookie clears")
+				got = append(got, scope{c.Name, c.Domain})
+			}
+			assert.ElementsMatch(cc.want, got)
+		})
+	}
 }
 
 func TestAuthValidateCSRFCookie(t *testing.T) {

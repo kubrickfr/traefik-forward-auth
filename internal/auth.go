@@ -192,10 +192,10 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 	}
 
 	return &http.Cookie{
-		Name:     config.CookieName,
+		Name:     authCookieName(r),
 		Value:    value,
 		Path:     "/",
-		Domain:   cookieDomain(r.Host),
+		Domain:   authCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
 		SameSite: http.SameSiteLaxMode,
@@ -206,10 +206,10 @@ func MakeCookie(r *http.Request, object any) (*http.Cookie, error) {
 // ClearCookie clears the auth cookie
 func ClearCookie(r *http.Request) *http.Cookie {
 	return &http.Cookie{
-		Name:     config.CookieName,
+		Name:     authCookieName(r),
 		Value:    "",
 		Path:     "/",
-		Domain:   cookieDomain(r.Host),
+		Domain:   authCookieDomain(r),
 		HttpOnly: true,
 		Secure:   !config.InsecureCookie,
 		SameSite: http.SameSiteLaxMode,
@@ -217,33 +217,65 @@ func ClearCookie(r *http.Request) *http.Cookie {
 	}
 }
 
-// clearLegacyCookie clears the auth cookie that was issued before cookies
-// became host-only when no cookie domain matches, or returns nil if a cookie
-// domain matches.
+// clearLegacyCookie returns expired cookies for every auth cookie an older
+// version could have set for the request under a name or scope that
+// ClearCookie does not clear, or nil when a cookie domain matches, since the
+// cookie issued then has not changed.
 //
-// Such cookies were scoped with Domain set to the request host. Browsers keep
-// a domain cookie apart from a host-only one of the same name, so ClearCookie
-// alone leaves the old cookie valid until its lifetime runs out. This only
-// ever deletes, and exists only for the transition from those domain-scoped
-// cookies; when a cookie domain matches, the cookie set has not changed.
-func clearLegacyCookie(r *http.Request) *http.Cookie {
-	if cookieDomain(r.Host) != "" {
+// Browsers keep cookies of different names, or of one name but different
+// scopes, apart, so ClearCookie alone leaves those valid until their lifetime
+// runs out. They are named config.CookieName, without the __Host- prefix, and
+// were either scoped with Domain set to the request host, before cookies
+// became host-only, or host-only, before the prefix. ClearCookie clears the
+// latter itself where the prefix does not apply.
+//
+// net/http drops a Domain attribute it deems invalid, an IPv6 literal for
+// instance, so for such a host the former went out host-only, and is left out
+// rather than sent as a duplicate of the latter. This only ever deletes, and
+// exists only for the transition.
+func clearLegacyCookie(r *http.Request) []*http.Cookie {
+	if authCookieDomain(r) != "" {
 		return nil
 	}
-	c := ClearCookie(r)
-	c.Domain = stripPort(r.Host)
-	return c
+	legacy := func(domain string) *http.Cookie {
+		c := ClearCookie(r)
+		c.Name = config.CookieName
+		c.Domain = domain
+		return c
+	}
+
+	var cookies []*http.Cookie
+	if c := legacy(stripPort(r.Host)); c.Valid() == nil {
+		cookies = append(cookies, c)
+	}
+	if authCookieName(r) != config.CookieName {
+		cookies = append(cookies, legacy(""))
+	}
+	return cookies
 }
 
-func buildCSRFCookieName(nonce string) string {
-	return config.CSRFCookieName + "_" + nonce[:6]
+// csrfNonceLen is the number of characters of the nonce that a CSRF cookie
+// name ends with
+const csrfNonceLen = 6
+
+// csrfCookiePrefix returns the part of the names of the CSRF cookies for the
+// request that comes before the nonce
+func csrfCookiePrefix(r *http.Request) string {
+	return hostPrefixed(config.CSRFCookieName, csrfCookieDomain(r)) + "_"
+}
+
+// csrfCookieName returns the name of the CSRF cookie for the request of the
+// login flow with the given nonce, or state, which starts with the nonce
+func csrfCookieName(r *http.Request, nonce string) string {
+	return csrfCookiePrefix(r) + nonce[:csrfNonceLen]
 }
 
 // isCSRFCookie reports whether the given cookie name is one that
-// buildCSRFCookieName could have produced
-func isCSRFCookie(name string) bool {
-	prefix := config.CSRFCookieName + "_"
-	return strings.HasPrefix(name, prefix) && len(name) == len(prefix)+6
+// csrfCookieName could have produced for the request. Where the __Host-
+// prefix applies, a cookie planted under the plain name is not one.
+func isCSRFCookie(r *http.Request, name string) bool {
+	prefix := csrfCookiePrefix(r)
+	return strings.HasPrefix(name, prefix) && len(name) == len(prefix)+csrfNonceLen
 }
 
 // MakeCSRFCookie makes a csrf cookie (used during login only)
@@ -257,7 +289,7 @@ func isCSRFCookie(name string) bool {
 // sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
-		Name:     buildCSRFCookieName(nonce),
+		Name:     csrfCookieName(r, nonce),
 		Value:    nonce,
 		Path:     "/",
 		Domain:   csrfCookieDomain(r),
@@ -285,7 +317,7 @@ func ClearCSRFCookie(r *http.Request, c *http.Cookie) *http.Cookie {
 // FindCSRFCookie extracts the CSRF cookie from the request based on state.
 func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 	// Check for CSRF cookie
-	return r.Cookie(buildCSRFCookieName(state))
+	return r.Cookie(csrfCookieName(r, state))
 }
 
 // ValidateCSRFCookie validates the csrf cookie against state
@@ -359,6 +391,44 @@ func csrfCookieDomain(r *http.Request) string {
 		return domain
 	}
 	return ""
+}
+
+// authCookieDomain returns the Domain attribute of the auth cookie for the
+// request, see cookieDomain
+func authCookieDomain(r *http.Request) string {
+	return cookieDomain(r.Host)
+}
+
+// authCookieName returns the name of the auth cookie for the request
+func authCookieName(r *http.Request) string {
+	return hostPrefixed(config.CookieName, authCookieDomain(r))
+}
+
+// hostCookiePrefix is the cookie name prefix that browsers reserve for
+// cookies set by the very host they are sent to, see hostPrefixed
+const hostCookiePrefix = "__Host-"
+
+// hostPrefixed returns the given cookie name with the "__Host-" prefix if a
+// cookie with the given Domain attribute can carry it, and as is otherwise.
+//
+// A sibling host under the same registrable domain can set a cookie with a
+// Domain attribute that covers the protected host, and a plain-http origin
+// can set one for that host directly, so either can plant a cookie under the
+// name we use, which the browser then sends to the protected host. A planted
+// CSRF cookie makes for a login CSRF, a planted auth cookie for a session
+// fixation. RFC 6265bis section 4.1.3 has browsers refuse to store a cookie
+// whose name starts with "__Host-" unless it is Secure, has no Domain
+// attribute and has Path=/, which only the exact host, over a secure channel,
+// can set.
+//
+// Every cookie here has Path=/, so the prefix applies unless "insecure-cookie"
+// turns Secure off, or the cookie has a Domain attribute, which it needs
+// whenever it has to reach every host under a cookie domain.
+func hostPrefixed(name, domain string) string {
+	if !config.InsecureCookie && domain == "" {
+		return hostCookiePrefix + name
+	}
+	return name
 }
 
 // stripPort returns host without its port, coping with IPv6 literals

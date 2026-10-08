@@ -15,6 +15,7 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/traPtitech/traefik-forward-auth/internal/token"
 	"golang.org/x/oauth2"
 )
 
@@ -162,7 +163,7 @@ func TestServerAuthHandlerExpired(t *testing.T) {
 	// Check for CSRF cookie
 	var cookie *http.Cookie
 	for _, c := range res.Cookies() {
-		if strings.HasPrefix(c.Name, config.CSRFCookieName) {
+		if isCSRFCookie(req, c.Name) {
 			cookie = c
 		}
 	}
@@ -185,7 +186,7 @@ func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
 	res, _ := doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
-	cleared, set := splitCSRFCookies(res)
+	cleared, set := splitCSRFCookies(req, res)
 	assert.Len(cleared, 0, "csrf cookies should not be purged at the threshold")
 	assert.Len(set, 1, "a new csrf cookie should be set")
 
@@ -197,10 +198,27 @@ func TestServerAuthHandlerCSRFCookiePurge(t *testing.T) {
 	res, _ = doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
-	cleared, set = splitCSRFCookies(res)
+	cleared, set = splitCSRFCookies(req, res)
 	assert.Len(cleared, maxCSRFCookies+1, "all csrf cookies should be purged past the threshold")
 	assert.Len(set, 1, "a new csrf cookie should still be set")
 	assert.Len(res.Cookies(), len(cleared)+len(set), "only csrf cookies should be modified")
+
+	// A csrf cookie planted under the plain name is neither counted towards
+	// the threshold nor cleared
+	req = newHTTPRequest("GET", "http://example.com/foo")
+	addCSRFCookies(req, maxCSRFCookies)
+	planted := &http.Cookie{Name: config.CSRFCookieName + "_abcdef", Value: "01234567890123456789012345678901"}
+	req.AddCookie(planted)
+	res, _ = doHttpRequest(req, nil)
+	require.True(t, res.StatusCode >= 300 && res.StatusCode < 400,
+		"request without auth cookie should be redirected, got %d", res.StatusCode)
+
+	cleared, set = splitCSRFCookies(req, res)
+	assert.Len(cleared, 0, "a plain-named csrf cookie should not count towards the threshold")
+	assert.Len(set, 1, "a new csrf cookie should be set")
+	for _, c := range res.Cookies() {
+		assert.NotEqual(planted.Name, c.Name, "a plain-named csrf cookie should not be cleared")
+	}
 }
 
 func TestServerAuthHandlerValid(t *testing.T) {
@@ -219,6 +237,32 @@ func TestServerAuthHandlerValid(t *testing.T) {
 	users := res.Header["X-Forwarded-User"]
 	assert.Len(users, 1, "valid request should have X-Forwarded-User header")
 	assert.Equal([]string{"test@example.com"}, users, "X-Forwarded-User header should match user")
+}
+
+func TestServerAuthHandlerRejectsUnprefixedAuthCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Session fixation: a sibling host, or a plain-http origin, plants a
+	// cookie of its own session under the plain name, which the browser then
+	// sends to the protected host. Where the auth cookie is host-only, only
+	// the __Host- prefixed name, which they cannot set, is accepted.
+	value, err := token.SignToken(m{"email": "test@example.com"}, cookieExpiry().Unix(), config.secretBytes)
+	require.NoError(t, err)
+
+	req := newHTTPRequest("GET", "https://app.example.com/foo")
+	res, _ := doHttpRequest(req, &http.Cookie{Name: config.CookieName, Value: value})
+	assert.True(res.StatusCode >= 300 && res.StatusCode < 400,
+		"a plain-named auth cookie should not authenticate, got %d", res.StatusCode)
+	fwd, err := res.Location()
+	if assert.NoError(err) {
+		assert.Equal("accounts.google.com", fwd.Host, "request should be redirected to log in")
+	}
+
+	req = newHTTPRequest("GET", "https://app.example.com/foo")
+	res, _ = doHttpRequest(req, &http.Cookie{Name: authCookieName(req), Value: value})
+	assert.Equal(200, res.StatusCode, "the same token under the prefixed name should authenticate")
+	assert.Equal([]string{"test@example.com"}, res.Header["X-Forwarded-User"])
 }
 
 func TestServerSoftAuthHandler(t *testing.T) {
@@ -387,7 +431,7 @@ func TestServerAuthHandlerMultipleCookies_validSecond(t *testing.T) {
 	validCookie, err := MakeCookie(req, m{"email": "test@example.com"})
 	assert.NoError(err)
 
-	invalidCookie := &http.Cookie{Name: config.CookieName, Value: "invalid.token.value"}
+	invalidCookie := &http.Cookie{Name: authCookieName(req), Value: "invalid.token.value"}
 
 	// Add invalid cookie first, then valid cookie
 	req.Header.Add("Cookie", invalidCookie.String())
@@ -408,8 +452,8 @@ func TestServerAuthHandlerMultipleCookies_allInvalid(t *testing.T) {
 	// When all cookies are invalid, the request should be rejected
 	req := newHTTPRequest("GET", "http://example.com/foo")
 
-	invalidCookie1 := &http.Cookie{Name: config.CookieName, Value: "invalid.token.one"}
-	invalidCookie2 := &http.Cookie{Name: config.CookieName, Value: "invalid.token.two"}
+	invalidCookie1 := &http.Cookie{Name: authCookieName(req), Value: "invalid.token.one"}
+	invalidCookie2 := &http.Cookie{Name: authCookieName(req), Value: "invalid.token.two"}
 
 	req.Header.Add("Cookie", invalidCookie1.String())
 	req.Header.Add("Cookie", invalidCookie2.String())
@@ -544,17 +588,19 @@ func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
 
 	// Once the purge threshold is passed, only cookies named like our own CSRF
 	// cookies should be cleared, not unrelated cookies that happen to contain
-	// the configured name, nor ones that merely share its prefix
+	// the configured name, nor ones that merely share its prefix, nor ones
+	// planted under the name without the __Host- prefix
 	req := newHTTPRequest("GET", "http://example.com/foo")
 	stale := make([]*http.Cookie, maxCSRFCookies+1)
 	for i := range stale {
 		nonce := fmt.Sprintf("%06d%026d", i, 0)
-		stale[i] = &http.Cookie{Name: buildCSRFCookieName(nonce), Value: "stale"}
+		stale[i] = &http.Cookie{Name: csrfCookieName(req, nonce), Value: "stale"}
 		req.AddCookie(stale[i])
 	}
 	foreign := []*http.Cookie{
 		{Name: "third_party" + config.CSRFCookieName, Value: "keep"},
 		{Name: config.CSRFCookieName + "_session", Value: "keep"},
+		{Name: config.CSRFCookieName + "_abcdef", Value: "keep"},
 	}
 	for _, c := range foreign {
 		req.AddCookie(c)
@@ -563,7 +609,7 @@ func TestServerAuthRedirectClearsOnlyCSRFCookies(t *testing.T) {
 	res, _ := doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "request without auth cookie should be redirected")
 
-	cleared, _ := splitCSRFCookies(res)
+	cleared, _ := splitCSRFCookies(req, res)
 	clearedNames := lo.Map(cleared, func(c *http.Cookie, _ int) string { return c.Name })
 	for _, c := range stale {
 		assert.Contains(clearedNames, c.Name, "stale csrf cookie should be cleared")
@@ -621,6 +667,142 @@ func TestServerAuthCallback(t *testing.T) {
 	assert.Equal("http", fwd.Scheme, "valid request should be redirected to return url")
 	assert.Equal("example.com", fwd.Host, "valid request should be redirected to return url")
 	assert.Equal("", fwd.Path, "valid request should be redirected to return url")
+
+	// The csrf cookie should be cleared, and the auth cookie set host-only
+	// under the __Host- prefixed name
+	var clearedCSRF, auth *http.Cookie
+	for _, rc := range res.Cookies() {
+		switch rc.Name {
+		case c.Name:
+			clearedCSRF = rc
+		case "__Host-_forward_auth":
+			auth = rc
+		}
+	}
+	if assert.NotNil(clearedCSRF, "csrf cookie should be cleared") {
+		assert.Equal("", clearedCSRF.Value)
+		assert.Equal("", clearedCSRF.Domain)
+	}
+	if assert.NotNil(auth, "auth cookie should be set") {
+		assert.NotEmpty(auth.Value)
+		assert.Equal("", auth.Domain)
+		assert.True(auth.Secure)
+	}
+}
+
+func TestServerAuthCallbackRejectsUnprefixedCSRFCookie(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// Setup OAuth server
+	server, serverURL := NewOAuthServer(t)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/token",
+	}
+	config.Providers.Google.UserURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/userinfo",
+	}
+
+	// Login CSRF: a sibling host plants a csrf cookie matching the state of a
+	// login of its own, then sends the user to the callback with that state.
+	// Where the csrf cookie is host-only, only the __Host- prefixed name, which
+	// it cannot set, is accepted.
+	nonce := "12345678901234567890123456789012"
+	req := newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
+	planted := &http.Cookie{Name: config.CSRFCookieName + "_" + nonce[:6], Value: nonce}
+	res, _ := doHttpRequest(req, planted)
+	assert.Equal(401, res.StatusCode, "auth callback with a plain-named csrf cookie shouldn't be authorised")
+	for _, c := range res.Cookies() {
+		assert.NotEqual(authCookieName(req), c.Name, "no auth cookie should be set")
+	}
+
+	// The same cookie under the prefixed name completes the login
+	req = newHTTPRequest("GET", "http://example.com/_oauth?state="+nonce+":google:http://example.com")
+	res, _ = doHttpRequest(req, &http.Cookie{Name: csrfCookieName(req, nonce), Value: nonce})
+	assert.True(res.StatusCode >= 300 && res.StatusCode < 400,
+		"auth callback with the prefixed csrf cookie should be allowed, got %d", res.StatusCode)
+}
+
+func TestServerCSRFRoundTrip(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	initTestConfig()
+
+	// Setup OAuth server
+	server, serverURL := NewOAuthServer(t)
+	defer server.Close()
+	config.Providers.Google.TokenURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/token",
+	}
+	config.Providers.Google.UserURL = &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   serverURL.Host,
+		Path:   "/userinfo",
+	}
+
+	// An unauthenticated request is redirected to the provider, with a csrf
+	// cookie that only this host can have set
+	req := newHTTPRequest("GET", "https://app.example.com/foo")
+	res, _ := doHttpRequest(req, nil)
+	require.True(res.StatusCode >= 300 && res.StatusCode < 400,
+		"unauthenticated request should be redirected, got %d", res.StatusCode)
+
+	var csrf *http.Cookie
+	for _, c := range res.Cookies() {
+		if isCSRFCookie(req, c.Name) {
+			csrf = c
+		}
+	}
+	require.NotNil(csrf, "a csrf cookie should be set")
+	assert.True(strings.HasPrefix(csrf.Name, "__Host-"), "csrf cookie %s should carry the __Host- prefix", csrf.Name)
+	assert.Equal("", csrf.Domain)
+	assert.True(csrf.Secure)
+
+	fwd, err := res.Location()
+	require.NoError(err)
+	state := fwd.Query().Get("state")
+	require.NotEmpty(state)
+
+	// The provider sends the user back to the callback with the state, and the
+	// browser sends the csrf cookie along
+	req = newHTTPRequest("GET", "https://app.example.com/_oauth?code=123&state="+url.QueryEscape(state))
+	res, _ = doHttpRequest(req, &http.Cookie{Name: csrf.Name, Value: csrf.Value})
+	require.True(res.StatusCode >= 300 && res.StatusCode < 400,
+		"auth callback should redirect, got %d", res.StatusCode)
+
+	fwd, err = res.Location()
+	require.NoError(err)
+	assert.Equal("https://app.example.com/foo", fwd.String(), "callback should redirect to the original url")
+
+	var clearedCSRF, auth *http.Cookie
+	for _, c := range res.Cookies() {
+		switch c.Name {
+		case csrf.Name:
+			clearedCSRF = c
+		case "__Host-_forward_auth":
+			auth = c
+		}
+	}
+	if assert.NotNil(clearedCSRF, "csrf cookie should be cleared") {
+		assert.Equal("", clearedCSRF.Value)
+		assert.True(clearedCSRF.Expires.Before(time.Now()), "csrf cookie should have expired")
+	}
+	require.NotNil(auth, "auth cookie should be set under the __Host- prefixed name")
+	assert.Equal("", auth.Domain)
+	assert.True(auth.Secure)
+
+	// The auth cookie authenticates the next request
+	req = newHTTPRequest("GET", "https://app.example.com/foo")
+	res, _ = doHttpRequest(req, &http.Cookie{Name: auth.Name, Value: auth.Value})
+	assert.Equal(200, res.StatusCode, "the auth cookie should authenticate")
+	assert.Equal([]string{"example@example.com"}, res.Header["X-Forwarded-User"])
 }
 
 func TestServerAuthCallbackExchangeFailure(t *testing.T) {
@@ -712,11 +894,11 @@ func TestServerAuthCallbackCookieFailure(t *testing.T) {
 	assert.Equal("Internal server error\n", body)
 	assert.Empty(res.Header.Get("Location"), "auth callback should not redirect without a cookie")
 	for _, rc := range res.Cookies() {
-		assert.NotEqual(config.CookieName, rc.Name, "auth callback should not set an auth cookie")
+		assert.NotEqual(authCookieName(req), rc.Name, "auth callback should not set an auth cookie")
 	}
 
 	// The CSRF cookie is cleared before the cookie is made, and should still be
-	cleared, set := splitCSRFCookies(res)
+	cleared, set := splitCSRFCookies(req, res)
 	clearedNames := lo.Map(cleared, func(rc *http.Cookie, _ int) string { return rc.Name })
 	assert.Equal([]string{c.Name}, clearedNames, "auth callback should still clear the csrf cookie")
 	assert.Empty(set, "auth callback should not set a csrf cookie")
@@ -745,7 +927,7 @@ func TestServerLogout(t *testing.T) {
 	// Check for cookie
 	var cookie *http.Cookie
 	for _, c := range res.Cookies() {
-		if c.Name == config.CookieName {
+		if c.Name == authCookieName(req) {
 			cookie = c
 		}
 	}
@@ -760,7 +942,7 @@ func TestServerLogout(t *testing.T) {
 	// Check for cookie
 	cookie = nil
 	for _, c := range res.Cookies() {
-		if c.Name == config.CookieName {
+		if c.Name == authCookieName(req) {
 			cookie = c
 		}
 	}
@@ -848,10 +1030,12 @@ func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 		AuthRule:  "True()",
 	}
 
-	clearedAuthCookies := func(res *http.Response) []string {
+	// cleared returns the Domain of every cookie of the given name that the
+	// response clears, clearedAuthCookies those of the plain-named auth cookie
+	cleared := func(res *http.Response, name string) []string {
 		var domains []string
 		for _, c := range res.Cookies() {
-			if c.Name != config.CookieName {
+			if c.Name != name {
 				continue
 			}
 			assert.Equal("", c.Value, "auth cookie should be cleared")
@@ -860,14 +1044,21 @@ func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 		}
 		return domains
 	}
+	clearedAuthCookies := func(res *http.Response) []string {
+		return cleared(res, config.CookieName)
+	}
 
-	// Overlay mode, no cookie domain matches: the host-only cookie is cleared,
-	// and so is the one older versions scoped to the request host
+	// Overlay mode, no cookie domain matches: the __Host- cookie is cleared,
+	// and so are the plain-named ones older versions set, host-only before the
+	// prefix and scoped to the request host before cookies became host-only
 	req := newHTTPRequest("GET", "http://app.example.com:8443/_oauth/logout")
 	res, _ := doHttpRequest(req, nil)
 	require.Equal(t, 303, res.StatusCode, "should return a 303")
 	assert.ElementsMatch([]string{"", "app.example.com"}, clearedAuthCookies(res),
-		"logout should clear both the host-only and the legacy domain cookie")
+		"logout should clear both the plain-named host-only and legacy domain cookies")
+	assert.Equal([]string{""}, cleared(res, "__Host-_forward_auth"),
+		"logout should clear the current host-only cookie")
+	assert.Len(res.Cookies(), 3, "logout should clear exactly these three cookies")
 
 	// A matching cookie domain: only the domain-scoped cookie, which is what
 	// was always issued in that case
@@ -877,6 +1068,7 @@ func TestServerLogoutClearsLegacyCookie(t *testing.T) {
 	require.Equal(t, 303, res.StatusCode, "should return a 303")
 	assert.Equal([]string{"example.com"}, clearedAuthCookies(res),
 		"logout should only clear the cookie domain's cookie when one matches")
+	assert.Len(res.Cookies(), 1, "logout should clear nothing else when a cookie domain matches")
 }
 
 func TestServerDefaultAction(t *testing.T) {
@@ -1126,21 +1318,22 @@ func doHttpRequest(r *http.Request, c *http.Cookie) (*http.Response, string) {
 }
 
 // addCSRFCookies adds n csrf cookies to a request, mimicking the ones left
-// behind by auth flows that were started but never completed.
+// behind by auth flows that were started but never completed, oldest first.
 func addCSRFCookies(r *http.Request, n int) {
 	for i := range n {
 		r.AddCookie(&http.Cookie{
-			Name:  fmt.Sprintf("%s_stale%d", config.CSRFCookieName, i),
+			Name:  csrfCookiePrefix(r) + fmt.Sprintf("st%04d", i),
 			Value: "01234567890123456789012345678901",
 		})
 	}
 }
 
-// splitCSRFCookies partitions the csrf cookies set by a response into those
-// being cleared (empty value, expiry in the past) and those being set.
-func splitCSRFCookies(res *http.Response) (cleared, set []*http.Cookie) {
+// splitCSRFCookies partitions the csrf cookies for a request set by its
+// response into those being cleared (empty value, expiry in the past) and
+// those being set.
+func splitCSRFCookies(r *http.Request, res *http.Response) (cleared, set []*http.Cookie) {
 	for _, c := range res.Cookies() {
-		if !isCSRFCookie(c.Name) {
+		if !isCSRFCookie(r, c.Name) {
 			continue
 		}
 		if c.Value == "" && c.Expires.Before(time.Now()) {

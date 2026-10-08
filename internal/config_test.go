@@ -409,6 +409,37 @@ providers:
 	})
 }
 
+func TestConfigRejectsHostPrefixedCookieName(t *testing.T) {
+	configWith := func(key, name string) string {
+		return `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+` + key + `: ` + name + `
+`
+	}
+
+	// The prefix is applied automatically wherever it can be, and browsers
+	// match it case-insensitively
+	for _, key := range []string{"cookie-name", "csrf-cookie-name"} {
+		for _, name := range []string{"__Host-session", "__host-session"} {
+			t.Run(key+"="+name, func(t *testing.T) {
+				_, err := NewConfig(prepareTmpFile("*.yaml", configWith(key, name)))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `"`+key+`"`)
+				assert.Contains(t, err.Error(), "applied automatically")
+			})
+		}
+
+		t.Run(key+" containing the prefix further in is accepted", func(t *testing.T) {
+			_, err := NewConfig(prepareTmpFile("*.yaml", configWith(key, "my__Host-session")))
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestConfigGetProvider(t *testing.T) {
 	assert := assert.New(t)
 	c := initTestConfig()
