@@ -445,6 +445,38 @@ rules:
 		assert.True(t, strings.HasPrefix(err.Error(), "invalid rule action, must be one of"))
 	})
 
+	// An entry with nothing under it decodes to nil, and used to make setup
+	// panic
+	for _, name := range []string{"default", "custom"} {
+		t.Run("empty rule entry "+name, func(t *testing.T) {
+			_, err := NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+rules:
+  `+name+`:
+`))
+			require.Error(t, err)
+			assert.Equal(t, `rule "`+name+`" has no settings`, err.Error())
+		})
+
+		t.Run("empty header entry "+name, func(t *testing.T) {
+			_, err := NewConfig(prepareTmpFile("*.yaml", `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+headers:
+  `+name+`:
+`))
+			require.Error(t, err)
+			assert.Equal(t, `header "`+name+`" has no settings`, err.Error())
+		})
+	}
+
 	t.Run("invalid auth rule", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
 secret: test-secret-at-least-32-bytes-long

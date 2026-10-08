@@ -3,8 +3,10 @@ package tfa
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -200,6 +202,15 @@ func (c *Config) setup() error {
 		return err
 	}
 
+	// Refuse an entry given with nothing under it, such as "default:" alone,
+	// which decodes to nil, rather than fail on it further on
+	if name, ok := emptyEntry(c.Rules); ok {
+		return fmt.Errorf("rule %q has no settings", name)
+	}
+	if name, ok := emptyEntry(c.Headers); ok {
+		return fmt.Errorf("header %q has no settings", name)
+	}
+
 	// Add the built-in rules the operator has not defined. A rule the
 	// operator defines under one of their names replaces the built-in one,
 	// priority included: like any rule of the operator's, it is ranked by the
@@ -245,6 +256,18 @@ func (c *Config) setup() error {
 	}
 
 	return nil
+}
+
+// emptyEntry returns the name of the first entry of m, in sorted order, that
+// is nil, as an entry of the config given with nothing under it decodes to,
+// and false if there is none.
+func emptyEntry[T any](m map[string]*T) (string, bool) {
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		if m[name] == nil {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // builtinRoutePriority is the priority of the built-in "callback" and
