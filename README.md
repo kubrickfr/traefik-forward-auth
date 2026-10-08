@@ -55,12 +55,12 @@ It seems to be a better bet to match against the `X-Forwarded-For` header.
 
 ## Why?
 
-- Seamlessly overlays any http service with a single endpoint (see: `url-path` in [Configuration](#configuration))
+- Seamlessly overlays any http service with a single endpoint (see: `callback-path` in [Configuration](#configuration))
 - Supports multiple providers including Google and OpenID Connect (supported by Azure, Github, Salesforce etc.)
 - Supports multiple domains/subdomains by dynamically generating redirect_uri's
 - Allows authentication to be selectively applied/bypassed based on request parameters (see `rules` in [Configuration](#configuration))
 - Supports use of centralised authentication host/redirect_uri (see `auth-host` in [Configuration](#configuration))
-- Allows authentication to persist across multiple domains (see [Cookie Domains](#cookie-domains))
+- Allows authentication to persist across multiple domains (see `cookie-domains` in [Configuration](#configuration))
 - Supports extended authentication beyond Google token lifetime (see: `lifetime` in [Configuration](#configuration))
 
 # Contents
@@ -141,7 +141,7 @@ Head to https://console.developers.google.com and make sure you've switched to t
 
 Create a new project then search for and select "Credentials" in the search bar. Fill out the "OAuth Consent Screen" tab.
 
-Click "Create Credentials" > "OAuth client ID". Select "Web Application", fill in the name of your app, skip "Authorized JavaScript origins" and fill "Authorized redirect URIs" with all the domains you will allow authentication from, appended with the `url-path` (e.g. https://app.test.com/_oauth)
+Click "Create Credentials" > "OAuth client ID". Select "Web Application", fill in the name of your app, skip "Authorized JavaScript origins" and fill "Authorized redirect URIs" with all the domains you will allow authentication from, appended with the `callback-path` (e.g. https://app.test.com/_oauth)
 
 You must set the `providers.google.client-id` and `providers.google.client-secret` config options.
 
@@ -165,7 +165,7 @@ You must set:
 - `providers.generic-oauth.client-secret` - Client Secret
 
 You can also set:
-- `providers.generic-oauth.scope`- Any scopes that should be included in the request (default: profile, email)
+- `providers.generic-oauth.scopes` - Any scopes that should be included in the request (default: `profile,email`)
 - `providers.generic-oauth.token-style` - How token is presented when querying the User URL. Can be `header` or `query`, defaults to `header`. With `header` the token is provided in an Authorization header, with query the token is provided in the `access_token` query string value.
 
 Please see the [Provider Setup](https://github.com/thomseddon/traefik-forward-auth/wiki/Provider-Setup) wiki page for examples.
@@ -212,15 +212,15 @@ They are parsed in the following precedence order.
 
 - `config`
 
-   Used to specify the path to a configuration file, can be set multiple times, each file will be read in the order they are passed. Options should be set in an INI format, for example:
+   Not an option itself, but the `-config` command-line flag (see [Command-line Args](#command-line-args)): the path to a single configuration file, in JSON, TOML or YAML as its extension says. For example, in YAML:
 
    ```yaml
-   url-path: _oauthpath
+   callback-path: /_oauthpath
    ```
 
 - `cookie-domains`
 
-  When set, if a user successfully completes authentication, then if the host of the original request requiring authentication is a subdomain of a given cookie domain, then the authentication cookie will be set for the higher level cookie domain. This means that a cookie can allow access to multiple subdomains without re-authentication. Can be specified multiple times.
+  When set, if a user successfully completes authentication, then if the host of the original request requiring authentication is a subdomain of a given cookie domain, then the authentication cookie will be set for the higher level cookie domain. This means that a cookie can allow access to multiple subdomains without re-authentication. Takes a list, comma separated in an environment variable (`COOKIE_DOMAINS=example.com,test.org`).
 
    For example:
    ```yaml
@@ -233,7 +233,7 @@ They are parsed in the following precedence order.
 
    When no cookie domain matches the host of the original request, the auth cookie is set without a `Domain` attribute, which makes it host-only: it is sent back for that exact host and not for any of its subdomains.
 
-   Beware however, if using cookie domains whilst running multiple instances of traefik/traefik-forward-auth for the same domain, the cookies will clash. You can fix this by using a different `cookie-name` in each host/cluster or by using the same `cookie-secret` in both instances.
+   Beware however, if using cookie domains whilst running multiple instances of traefik/traefik-forward-auth for the same domain, the cookies will clash. You can fix this by using a different `cookie-name` in each host/cluster or by using the same `secret` in both instances.
 
 - `insecure-cookie`
 
@@ -291,7 +291,7 @@ They are parsed in the following precedence order.
            - `login`
            - `logout`
            - `callback`
-       - `route-rule` - a rule to match a request, this uses traefik's v3 rule parser for which you can find the documentation here: https://docs.traefik.io/v3.0/routing/routers/#rule, supported values are summarised here:
+       - `route-rule` - a rule to match a request, this uses traefik's v3 rule syntax, documented at https://doc.traefik.io/traefik/routing/routers/#rule, supported values are summarised here:
            - ``Header(`key`, `value`)``
            - ``HeaderRegexp(`key`, `regexp`)``
            - ``Host(`example.com`)``
@@ -308,19 +308,22 @@ They are parsed in the following precedence order.
          - ``Regexp(`path`, `pattern`)`` - Passes when the userinfo matches the pattern.
 
    For example:
-   ```
-   # Allow requests that being with `/api/public` and contain the `Content-Type` header with a value of `application/json`
-   rules.1.action = allow
-   rules.1.route-rule = PathPrefix(`/api/public`) && Header(`Content-Type`, `application/json`)
-
-   # Allow requests that have the exact path `/public`
-   rules.two.action = allow
-   rules.two.route-rule = Path(`/public`)
-
-   # Allow jane@example.com to `/janes-eyes-only`
-   rules.two.action = allow
-   rules.two.route-rule = Path(`/janes-eyes-only`)
-   rules.two.auth-rule = In(`email`, `jane@example.com`)
+   ```yaml
+   rules:
+     # Allow requests that begin with `/api/public` and carry `Content-Type: application/json`
+     "1":
+       action: allow
+       route-rule: 'PathPrefix(`/api/public`) && Header(`Content-Type`, `application/json`)'
+     # Allow requests that have the exact path `/public`
+     two:
+       action: allow
+       route-rule: 'Path(`/public`)'
+     # Let only jane@example.com reach `/janes-eyes-only`. This needs "auth":
+     # "allow" lets every request through and never evaluates auth-rule.
+     three:
+       action: auth
+       route-rule: 'Path(`/janes-eyes-only`)'
+       auth-rule: 'In(`email`, `jane@example.com`)'
    ```
 
    Note: It is possible to break your redirect flow with rules, please be careful not to create an `allow` rule that matches your redirect_uri unless you know what you're doing. This limitation is being tracked in #101 and the behaviour will change in future releases.
@@ -354,16 +357,21 @@ They are parsed in the following precedence order.
 
    Default: `email`
 
-- `trusted-ip-address`
+- `trusted-ip-addresses`
 
-  This option adds an IP address or an IP network given in CIDR notation to the list of trusted networks. Requests originating
-  from a trusted network are considered authenticated and are never redirected to an OAuth IDP. The option can be used
-  multiple times to add many trusted address ranges.
+  A list of IP addresses, or IP networks in CIDR notation, to trust. Requests originating from a trusted network are
+  considered authenticated and are never redirected to an OAuth IDP. In an environment variable the list is comma
+  separated (`TRUSTED_IP_ADDRESSES=2.3.4.5,30.1.0.0/16`).
 
-  * `trusted-ip-address: 2.3.4.5` adds a single IP (`2.3.4.5`) as a trusted IP.
-  * `trusted-ip-address: 30.1.0.0/16` adds the address range from `30.1.0.1` to `30.1.255.254` as a trusted range
+  ```yaml
+  trusted-ip-addresses:
+    - 2.3.4.5       # a single IPv4 address
+    - 30.1.0.0/16   # the range from 30.1.0.0 to 30.1.255.255
+    - 2001:db8::1   # a single IPv6 address
+  ```
 
-  The list of trusted networks is initially empty.
+  The list of trusted networks is initially empty. The key is plural: `trusted-ip-address`, as earlier versions of this
+  README spelled it, is not an option and is silently ignored, leaving the list empty.
 
 ## Concepts
 
@@ -441,15 +449,15 @@ See the examples directory for more examples.
 You can also leverage the `rules` config to selectively apply authentication via traefik-forward-auth. For example if you enabled global authentication by enabling forward authentication for an entire entrypoint, you can still exclude some patterns from requiring authentication:
 
 ```yaml
-rule:
+rules:
   # Allow requests to 'dash.example.com'
   "1":
     action: allow
-    rule: Host(`dash.example.com`)
+    route-rule: 'Host(`dash.example.com`)'
   # Allow requests to `app.example.com/public`
   two:
     action: allow
-    rule: Host(`app.example.com`) && Path(`/public`)
+    route-rule: 'Host(`app.example.com`) && Path(`/public`)'
 ```
 
 ### Operation Modes
@@ -489,8 +497,8 @@ With this setup, only `auth.test.com` must be permitted in the Google console.
 
 Two criteria must be met for an `auth-host` to be used:
 
-1. Request matches given `cookie-domain`
-2. `auth-host` is also subdomain of same `cookie-domain`
+1. Request matches one of the `cookie-domains`
+2. `auth-host` is also a subdomain of that same cookie domain (setup refuses an `auth-host` that matches none of them)
 
 Please note: For Auth Host mode to work, you must ensure that requests to your auth-host are routed to the traefik-forward-auth container, as demonstrated with the service labels in the [docker-compose-auth.yml](examples/traefik-v2/swarm/docker-compose-auth-host.yml) example and the [ingressroute resource](examples/traefik-v2/kubernetes/advanced-separate-pod/traefik-forward-auth/ingress.yaml) in a kubernetes example.
 
@@ -542,4 +550,4 @@ Note: This only clears the auth cookie from the users browser and as this servic
 
 ## License
 
-[MIT](LICENSE.md)
+[MIT](LICENCE)
