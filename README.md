@@ -273,7 +273,7 @@ They are parsed in the following precedence order.
 
    Used to sign cookies authentication, should be a random (e.g. `openssl rand -hex 16`)
 
-   Cookies are signed with HS256, so the secret should be at least 32 characters long; a shorter one is accepted but warned about at startup.
+   Cookies are signed with HS256, so the secret must be at least 32 bytes long; a shorter one is rejected at startup. The suggested `openssl rand -hex 16` already produces 32 characters.
 
 - `rules`
 

@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/samber/lo"
-	"github.com/sirupsen/logrus"
-	"github.com/sirupsen/logrus/hooks/test"
 	"golang.org/x/oauth2"
 
 	"github.com/stretchr/testify/assert"
@@ -32,7 +30,7 @@ func TestConfigDefaults(t *testing.T) {
 	assert := assert.New(t)
 
 	const leastValidConfig = `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -92,7 +90,7 @@ func TestConfigParseArgs(t *testing.T) {
 	assert := assert.New(t)
 
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -135,7 +133,7 @@ rules:
 
 func TestConfigParseUnknownFlags(t *testing.T) {
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -150,7 +148,7 @@ func TestConfigCommaSeperated(t *testing.T) {
 
 	c := initTestConfig()
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -168,7 +166,7 @@ func TestConfigParseYaml(t *testing.T) {
 	assert := assert.New(t)
 
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -207,7 +205,7 @@ rules:
 
 func TestConfigParseEnvironment(t *testing.T) {
 	assert := assert.New(t)
-	t.Setenv("SECRET", "super-secret")
+	t.Setenv("SECRET", "super-secret-super-secret-super-secret")
 	t.Setenv("COOKIE_NAME", "env_cookie_name")
 	t.Setenv("PROVIDERS_GOOGLE_CLIENT_ID", "env_client_id")
 	t.Setenv("PROVIDERS_GOOGLE_CLIENT_SECRET", "very-secret")
@@ -218,7 +216,7 @@ func TestConfigParseEnvironment(t *testing.T) {
 	c, err := NewConfig("")
 	require.Nil(t, err)
 
-	assert.Equal("super-secret", c.Secret, "variable should be read from environment")
+	assert.Equal("super-secret-super-secret-super-secret", c.Secret, "variable should be read from environment")
 	assert.Equal("env_cookie_name", c.CookieName, "variable should be read from environment")
 	assert.Equal("env_client_id", c.Providers.Google.ClientID, "variable should be read from environment")
 	assert.Equal("very-secret", c.Providers.Google.ClientSecret, "variable should be read from environment")
@@ -232,7 +230,7 @@ func TestConfigTransformation(t *testing.T) {
 	assert := assert.New(t)
 
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: verysecret
+secret: verysecret-verysecret-verysecret
 providers:
   google:
     client-id: id
@@ -245,7 +243,7 @@ lifetime: 200
 
 	assert.Equal("/_oauthpath", c.CallbackPath, "path should add slash to front")
 
-	assert.Equal("verysecret", c.Secret)
+	assert.Equal("verysecret-verysecret-verysecret", c.Secret)
 
 	assert.Equal(200, c.Lifetime)
 	assert.Equal(time.Second*time.Duration(200), c.lifetimeDuration, "lifetime should be read and converted to duration")
@@ -254,7 +252,7 @@ lifetime: 200
 func TestConfigOverride(t *testing.T) {
 	t.Run("overrides default headers", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -294,7 +292,7 @@ rules:
 
 	t.Run("default provider option not set", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 rules:
   "1":
     action: auth
@@ -306,7 +304,7 @@ rules:
 
 	t.Run("invalid rule action", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -322,7 +320,7 @@ rules:
 
 	t.Run("invalid auth rule", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -338,7 +336,7 @@ rules:
 
 	t.Run("invalid field ref from auth-rule", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -354,7 +352,7 @@ rules:
 
 	t.Run("invalid field ref from headers", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -370,7 +368,7 @@ headers:
 
 	t.Run("valid field ref", func(t *testing.T) {
 		tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -398,27 +396,16 @@ providers:
 `
 	}
 
-	t.Run("short secret warns", func(t *testing.T) {
-		hook := test.NewGlobal()
-		defer hook.Reset()
-
-		_, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret("very-secret")))
-		require.NoError(t, err)
-
-		entries := hook.AllEntries()
-		require.Len(t, entries, 1)
-		assert.Equal(t, logrus.WarnLevel, entries[0].Level)
-		assert.Contains(t, entries[0].Message, "\"secret\" is only 11 bytes long")
+	t.Run("short secret is rejected", func(t *testing.T) {
+		_, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret(strings.Repeat("a", minSecretLength-1))))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "at least 32 bytes")
 	})
 
-	t.Run("long enough secret does not warn", func(t *testing.T) {
-		hook := test.NewGlobal()
-		defer hook.Reset()
-
-		_, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret(strings.Repeat("a", minSecretLength))))
+	t.Run("32 byte secret is accepted", func(t *testing.T) {
+		c, err := NewConfig(prepareTmpFile("*.yaml", configWithSecret(strings.Repeat("a", minSecretLength))))
 		require.NoError(t, err)
-
-		assert.Empty(t, hook.AllEntries())
+		assert.Len(t, c.Secret, minSecretLength)
 	})
 }
 
@@ -448,7 +435,7 @@ func TestConfigTrustedNetworks(t *testing.T) {
 	assert := assert.New(t)
 
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
@@ -483,8 +470,8 @@ func TestConfigRedacted(t *testing.T) {
 	assert := assert.New(t)
 
 	c := &Config{
-		Secret:      "signing-key",
-		secretBytes: []byte("signing-key"),
+		Secret:      "signing-key-signing-key-signing-key",
+		secretBytes: []byte("signing-key-signing-key-signing-key"),
 	}
 	c.Providers.Google.ClientSecret = "google-secret"
 	c.Providers.OIDC.ClientSecret = "oidc-secret"
@@ -501,7 +488,7 @@ func TestConfigRedacted(t *testing.T) {
 	assert.Nil(r.Providers.OIDC.Config, "oauth2.Config holds its own copy of the client secret")
 
 	// The original must be untouched; Redacted is for logging, not mutation.
-	assert.Equal("signing-key", c.Secret)
+	assert.Equal("signing-key-signing-key-signing-key", c.Secret)
 	assert.Equal("oidc-secret", c.Providers.OIDC.ClientSecret)
 	assert.NotNil(c.Providers.OIDC.Config)
 }
@@ -511,7 +498,7 @@ func TestConfigRedacted(t *testing.T) {
 // assertions above, this walks the whole struct, so a credential field added in
 // future is caught here even if Redacted() is not updated to clear it.
 func TestConfigRedactedCoversEverySecret(t *testing.T) {
-	const sentinel = "SUPER-SECRET-SENTINEL"
+	const sentinel = "SUPER-SECRET-SENTINEL-VALUE-0123"
 
 	c := &Config{
 		Secret:      sentinel,

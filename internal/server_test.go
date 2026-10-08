@@ -26,7 +26,7 @@ type m = map[string]any
 
 func initTestConfig() *Config {
 	tmpConfigFile := prepareTmpFile("*.yaml", `
-secret: very-secret
+secret: test-secret-at-least-32-bytes-long
 providers:
   google:
     client-id: id
