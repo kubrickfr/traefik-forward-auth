@@ -103,6 +103,21 @@ func serveStalled(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// serveEndless responds with the start of a JSON object whose field value
+// never ends, until the client hangs up
+func serveEndless(field string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{%q:"`, field)
+		chunk := []byte(strings.Repeat("a", 32<<10))
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}
+}
+
 // providerFailure is a provider response that a call must turn into an error
 type providerFailure struct {
 	name    string
@@ -158,6 +173,27 @@ func assertRedirectNotFollowed(t *testing.T, code int, wantErr string, call prov
 }
 
 // Tests
+
+func TestHTTPClient(t *testing.T) {
+	assert := assert.New(t)
+
+	assert.Positive(CallTimeout, "provider calls should be bounded")
+	assert.Equal(CallTimeout, httpClient.Timeout)
+	if assert.NotNil(httpClient.CheckRedirect, "redirects should not be followed") {
+		assert.ErrorIs(httpClient.CheckRedirect(nil, nil), http.ErrUseLastResponse)
+	}
+}
+
+func TestIsErrorCode(t *testing.T) {
+	assert := assert.New(t)
+
+	for _, s := range []string{"invalid_grant", "a.b-c_D9", strings.Repeat("a", 64)} {
+		assert.True(isErrorCode(s), s)
+	}
+	for _, s := range []string{"", strings.Repeat("a", 65), "no such user", "invalid\"grant", "invalid_grant\n", "é"} {
+		assert.False(isErrorCode(s), s)
+	}
+}
 
 func TestDecodeResponse(t *testing.T) {
 	assert := assert.New(t)

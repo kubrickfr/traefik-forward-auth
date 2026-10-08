@@ -4,12 +4,12 @@ import (
 	"net"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tfa "github.com/traPtitech/traefik-forward-auth/internal"
+	"github.com/traPtitech/traefik-forward-auth/internal/provider"
 )
 
 func TestNewHTTPServer(t *testing.T) {
@@ -23,9 +23,9 @@ func TestNewHTTPServer(t *testing.T) {
 	assert.NotZero(server.WriteTimeout, "write timeout should be bounded")
 	assert.NotZero(server.IdleTimeout, "idle timeout should be bounded")
 	// Every provider bounds the auth callback's two provider calls, OIDC at 5
-	// seconds each and Google and generic-oauth at 10 at most, and the write
-	// timeout must outlast the slowest pair back to back
-	assert.Greater(server.WriteTimeout, 2*10*time.Second, "write timeout should outlast the provider calls")
+	// seconds each and Google and generic-oauth at provider.CallTimeout at
+	// most, and the write timeout must outlast the slowest pair back to back
+	assert.Greater(server.WriteTimeout, 2*provider.CallTimeout, "write timeout should outlast the provider calls")
 }
 
 func TestListenAndServeExitsOnError(t *testing.T) {

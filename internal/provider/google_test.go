@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -206,6 +207,20 @@ func TestGoogleGetUserFailures(t *testing.T) {
 
 func TestGoogleGetUserDoesNotFollowRedirect(t *testing.T) {
 	assertRedirectNotFollowed(t, http.StatusFound, "user info endpoint returned HTTP 302", googleGetUser)
+}
+
+func TestGoogleGetUserEndlessBody(t *testing.T) {
+	// The short timeout only limits the damage if the read is not bounded:
+	// the call must stop at the size limit, long before the timeout would
+	shortenClientTimeout(t)
+	u := newProviderServer(t, serveEndless("id"))
+
+	start := time.Now()
+	err := googleGetUser(t, u)
+	elapsed := time.Since(start)
+
+	assert.ErrorContains(t, err, "user info endpoint response exceeds 1048576 bytes")
+	assert.Less(t, elapsed, time.Second, "call should stop reading at the size limit")
 }
 
 // googleExchangeCode exchanges a code with a Google provider whose token

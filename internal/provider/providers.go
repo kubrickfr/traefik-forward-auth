@@ -12,15 +12,19 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// httpClient makes every request to a provider's token and user info
+// CallTimeout bounds each request to a provider's token and user info
 // endpoints. The auth callback makes two of them in sequence, and the server's
 // 30-second write timeout cannot cut them short: once it expires the response
 // fails, but the handler keeps waiting on the provider. Without a timeout here
 // a stalled provider would hold the callback goroutine forever. 10 seconds per
-// call keeps both calls inside the write timeout. It does not follow
-// redirects, see newHTTPClient. It is a variable so that tests can shorten
-// the timeout.
-var httpClient = newHTTPClient(10 * time.Second)
+// call keeps both calls inside the write timeout, which the server's tests
+// check against this value.
+const CallTimeout = 10 * time.Second
+
+// httpClient makes every request to a provider's token and user info
+// endpoints, giving up after CallTimeout. It does not follow redirects, see
+// newHTTPClient. It is a variable so that tests can shorten the timeout.
+var httpClient = newHTTPClient(CallTimeout)
 
 // newHTTPClient returns a client for provider calls that gives up after
 // timeout and does not follow redirects. The endpoints are fixed by
@@ -127,9 +131,11 @@ func (p *OAuthProvider) OAuthExchangeCode(redirectURI, code string) (*oauth2.Tok
 	ctx, cancel := context.WithDeadline(p.ctx, time.Now().Add(5*time.Second))
 	defer cancel()
 
-	// The deadline is the tighter bound, but going through httpClient rather
-	// than http.DefaultClient keeps every provider call on the same client.
-	// The oauth2 library checks the status and bounds the body itself.
+	// Going through httpClient rather than http.DefaultClient applies its
+	// no-redirect policy to the OIDC and generic-oauth token exchanges too, so
+	// that a redirect cannot replay the code and client secret to another
+	// host. Of its timeout and the deadline above, the deadline is the tighter
+	// bound. The oauth2 library checks the status and bounds the body itself.
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	token, err := config.Exchange(ctx, code)
