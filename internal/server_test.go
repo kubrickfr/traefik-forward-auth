@@ -81,6 +81,130 @@ func TestServerRootHandler(t *testing.T) {
 	assert.Equal("/should-not?ignore=me", req.URL.RequestURI(), "request url should be preserved if x-forwarded-uri not present")
 }
 
+func TestHasDotSegment(t *testing.T) {
+	// Paths as url.Parse leaves them in URL.Path, already decoded once
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"", false},
+		{"/public/index.html", false},
+		{"/public/a;b=c/d", false},
+		{"/public/...", false},
+		{"/public/..foo", false},
+		{"/public//admin", false},
+		{"/100%/report", false},
+		{"/public/../admin", true},
+		{"/public/./admin", true},
+		{"/admin/..", true},
+		{"/public/..;/admin", true},
+		{"/public/..;jsessionid=1/admin", true},
+		{"/public/.;/admin", true},
+		{`/public/..\admin`, true},
+		// Double encoding, decoded once by url.Parse
+		{"/public/%2e%2e/admin", true},
+		{"/public/%2F..%2Fadmin", true},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, hasDotSegment(tt.path), "hasDotSegment(%q)", tt.path)
+	}
+}
+
+func TestServerRootHandlerRejectsDotSegments(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+	config.Rules["public"] = &Rule{
+		Action:    "allow",
+		RouteRule: "PathPrefix(`/public`)",
+		Priority:  100,
+		AuthRule:  "True()",
+	}
+
+	// newHTTPRequest re-encodes the target, so set X-Forwarded-Uri verbatim
+	statusFor := func(uri string) int {
+		req := newHTTPRequest("GET", "http://example.com/")
+		req.Header.Set("X-Forwarded-Uri", uri)
+		res, _ := doHttpRequest(req, nil)
+		return res.StatusCode
+	}
+
+	for _, uri := range []string{
+		"/public/index.html",
+		"/public/foo%20bar",
+		"/public/a;b=c/d",
+		"/public/x?redirect=../y",
+	} {
+		assert.Equal(200, statusFor(uri), "%q should be allowed", uri)
+	}
+
+	code := statusFor("/private/page")
+	assert.True(300 <= code && code < 400, "/private/page should be redirected to login, got %d", code)
+
+	for _, uri := range []string{
+		"/public%2F..%2Fadmin",
+		"/public%2f..%2fadmin",
+		"/public/%2e%2e/admin",
+		"/public/%2E%2E/admin",
+		"/public/..;/admin",
+		"/public/../admin",
+		"/public/%2e/admin",
+		"/public/..%5Cadmin",
+		"/public/%252e%252e/admin",
+		"/public/..?x=1",
+		"/%zz",
+		// Routed, this would match no allow rule and be redirected, so a
+		// 400 shows the check runs first
+
+		"/private/../public/x",
+	} {
+		assert.Equal(400, statusFor(uri), "%q should be rejected", uri)
+	}
+}
+
+func TestServerRootHandlerHealthzUnaffected(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	// The default health rule only matches without X-Forwarded-Host
+	req := newHTTPRequest("GET", "http://example.com/healthz")
+	req.Header.Del("X-Forwarded-Host")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(200, res.StatusCode, "/healthz with forwarded headers but no host should be allowed")
+
+	w := httptest.NewRecorder()
+	NewServer().RootHandler(w, httptest.NewRequest("GET", "/healthz", nil))
+	assert.Equal(200, w.Code, "/healthz without forwarded headers should be allowed")
+
+	req = newHTTPRequest("GET", "http://example.com/")
+	req.Header.Set("X-Forwarded-Uri", "/healthz/../x")
+	req.Header.Del("X-Forwarded-Host")
+	res, _ = doHttpRequest(req, nil)
+	assert.Equal(400, res.StatusCode, "/healthz/../x should be rejected")
+}
+
+func TestServerRootHandlerLogsRejection(t *testing.T) {
+	assert := assert.New(t)
+	initTestConfig()
+
+	var hook *test.Hook
+	log, hook = test.NewNullLogger()
+
+	// %0a decodes to a newline inside URL.Path
+	req := newHTTPRequest("GET", "http://example.com/")
+	req.Header.Set("X-Forwarded-Uri", "/public/%0a/../x")
+	res, _ := doHttpRequest(req, nil)
+	assert.Equal(400, res.StatusCode)
+
+	entries := lo.Filter(hook.AllEntries(), func(e *logrus.Entry, _ int) bool {
+		return e.Level == logrus.WarnLevel && e.Data["handler"] == "Root"
+	})
+	require.Len(t, entries, 1)
+	path, ok := entries[0].Data["path"].(string)
+	require.True(t, ok, "path field should be a string")
+	assert.NotContains(path, "\n")
+	assert.Equal("/public//../x", path)
+}
+
 func TestServerAuthHandlerInvalid(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()

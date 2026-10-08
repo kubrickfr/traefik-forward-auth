@@ -3,6 +3,7 @@ package tfa
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"slices"
@@ -55,6 +56,63 @@ func (s *Server) buildRoutes() {
 	}
 }
 
+// hasDotSegment reports whether path has a "." or ".." segment, in which case
+// RootHandler rejects the request before any rule gets to match it.
+//
+// path is the decoded path of the forwarded request, r.URL.Path, in which
+// url.Parse has already turned %2F, %2E and %5C, in either case, into "/", "."
+// and "\". The muxer routes on the escaped path instead, decoding only the
+// non-reserved escapes, so "/public%2F..%2Fadmin", "/public/%2e%2e/admin" and
+// "/public/..;/admin" all match PathPrefix(`/public`), while a backend that
+// decodes or normalises them serves /admin. Traefik's sanitizer cleans a
+// literal "/../" before the request gets here, but it works on the escaped
+// path and leaves the others alone, and the gateway does not rely on it for
+// the literal form either.
+//
+// "\" counts as a separator, as it does for some backends. Each segment is cut
+// at its first ";", which Tomcat and others read as the start of path
+// parameters, so "..;" and "..;jsessionid=1" count as "..". Each segment is
+// also unescaped once more and checked again the same way, which catches
+// double encoding such as %252e%252e; a segment that does not unescape, like
+// "100%", is only checked as it is. A ";" or "\" anywhere else is left alone,
+// so matrix parameters such as "/users;id=5/x" still route.
+//
+// Encoded slashes without a dot segment are not rejected. They cannot take
+// the decoded path out of a prefix the gateway matched, since that prefix has
+// no escapes and so survives decoding unchanged. They can still keep a
+// narrower rule from matching, such as PathPrefix(`/api/admin`) for
+// "/api%2Fadmin", and leave the request to a broader one: that is a question
+// of how overlapping rules are written, not of dot segments, and is out of
+// scope here.
+func hasDotSegment(path string) bool {
+	for seg := range pathSegments(path) {
+		if isDotSegment(seg) {
+			return true
+		}
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil {
+			continue
+		}
+		for inner := range pathSegments(unescaped) {
+			if isDotSegment(inner) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pathSegments splits path into its segments, treating "\" as "/".
+func pathSegments(path string) iter.Seq[string] {
+	return strings.SplitSeq(strings.ReplaceAll(path, `\`, "/"), "/")
+}
+
+// isDotSegment reports whether seg, up to its first ";", is "." or "..".
+func isDotSegment(seg string) bool {
+	seg, _, _ = strings.Cut(seg, ";")
+	return seg == "." || seg == ".."
+}
+
 // RootHandler Overwrites the request method, host and URL with those from the
 // forwarded request so that it's correctly routed by mux
 func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +125,31 @@ func (s *Server) RootHandler(w http.ResponseWriter, r *http.Request) {
 		r.Host = v
 	}
 	if v := r.Header.Get("X-Forwarded-Uri"); v != "" {
-		r.URL, _ = url.Parse(v)
+		u, err := url.Parse(v)
+		if err != nil {
+			// A *url.Error quotes the whole input, query included, which
+			// the logger's "uri" field already carries redacted: keep the
+			// cause only
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				err = urlErr.Err
+			}
+			s.logger(r, "Root", "none", "Rejecting request").
+				WithError(err).
+				Warn("Rejecting request with an unparseable forwarded URI")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		r.URL = u
+	}
+
+	// Reject dot segments before any rule can match the path they hide
+	if r.URL != nil && hasDotSegment(r.URL.Path) {
+		s.logger(r, "Root", "none", "Rejecting request").
+			WithField("path", escapeNewlines(r.URL.Path)).
+			Warn("Rejecting request with a dot segment in its path")
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
 	}
 
 	// Pass to mux
