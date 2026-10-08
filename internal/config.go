@@ -102,7 +102,6 @@ func init() {
 	viper.SetDefault("csrf-cookie-name", "_forward_auth_csrf")
 	viper.SetDefault("lifetime", "43200")
 	viper.SetDefault("callback-path", "/_oauth")
-	viper.SetDefault("user-id-path", "email")
 	viper.SetDefault("port", "4181")
 	viper.SetDefault("info-fields", "email")
 
