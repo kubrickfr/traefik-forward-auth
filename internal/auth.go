@@ -1,7 +1,11 @@
 package tfa
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -254,20 +258,20 @@ func clearLegacyCookie(r *http.Request) []*http.Cookie {
 	return cookies
 }
 
-// csrfNonceLen is the number of characters of the nonce that a CSRF cookie
-// name ends with
+// csrfNonceLen is the number of characters of the state token, see
+// stateToken, that a CSRF cookie name ends with
 const csrfNonceLen = 6
 
 // csrfCookiePrefix returns the part of the names of the CSRF cookies for the
-// request that comes before the nonce
+// request that comes before the state token
 func csrfCookiePrefix(r *http.Request) string {
 	return hostPrefixed(config.CSRFCookieName, csrfCookieDomain(r)) + "_"
 }
 
 // csrfCookieName returns the name of the CSRF cookie for the request of the
-// login flow with the given nonce, or state, which starts with the nonce
-func csrfCookieName(r *http.Request, nonce string) string {
-	return csrfCookiePrefix(r) + nonce[:csrfNonceLen]
+// login flow with the given state token, or state, which starts with it
+func csrfCookieName(r *http.Request, token string) string {
+	return csrfCookiePrefix(r) + token[:csrfNonceLen]
 }
 
 // isCSRFCookie reports whether the given cookie name is one that
@@ -280,6 +284,10 @@ func isCSRFCookie(r *http.Request, name string) bool {
 
 // MakeCSRFCookie makes a csrf cookie (used during login only)
 //
+// The cookie holds the nonce of the login flow, and is named after its state
+// token, which the state starts with, so that the callback can find it, see
+// stateToken.
+//
 // Note, CSRF cookies live shorter than auth cookies, a fixed 1h.
 // That's because some CSRF cookies may belong to auth flows that don't complete
 // and thus may not get cleared by ClearCookie.
@@ -289,7 +297,7 @@ func isCSRFCookie(r *http.Request, name string) bool {
 // sent with it for the flow to complete.
 func MakeCSRFCookie(r *http.Request, nonce string) *http.Cookie {
 	return &http.Cookie{
-		Name:     csrfCookieName(r, nonce),
+		Name:     csrfCookieName(r, stateToken(nonce)),
 		Value:    nonce,
 		Path:     "/",
 		Domain:   csrfCookieDomain(r),
@@ -320,14 +328,15 @@ func FindCSRFCookie(r *http.Request, state string) (c *http.Cookie, err error) {
 	return r.Cookie(csrfCookieName(r, state))
 }
 
-// ValidateCSRFCookie validates the csrf cookie against state
+// ValidateCSRFCookie validates the csrf cookie against state: the state must
+// start with the state token of the nonce the cookie holds
 func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider string, redirect string, err error) {
 	if len(c.Value) != 32 {
 		return false, "", "", errors.New("invalid CSRF cookie value")
 	}
 
 	// Check nonce match
-	if c.Value != state[:32] {
+	if stateToken(c.Value) != state[:32] {
 		return false, "", "", errors.New("CSRF cookie does not match state")
 	}
 
@@ -342,9 +351,68 @@ func ValidateCSRFCookie(c *http.Cookie, state string) (valid bool, provider stri
 	return true, params[:split], params[split+1:], nil
 }
 
-// MakeState generates a state value
+// MakeState generates the state value of the login flow with the given nonce.
+// It starts with the state token of the nonce, not the nonce itself, see
+// stateToken.
 func MakeState(returnUrl string, p provider.Provider, nonce string) string {
-	return fmt.Sprintf("%s:%s:%s", nonce, p.Name(), returnUrl)
+	return fmt.Sprintf("%s:%s:%s", stateToken(nonce), p.Name(), returnUrl)
+}
+
+// stateToken returns the token that stands for the given nonce in the state
+// of its login flow, and in the name of its CSRF cookie: the first 32
+// characters of the hex encoded SHA-256 of the nonce.
+//
+// The state travels in URLs, to the provider and back, and so ends up in
+// browser histories, Referer headers, and the logs of the provider, of every
+// proxy on the way and of this gateway, whereas the nonce is meant to be known
+// only to the browser that started the flow, which holds it in the CSRF
+// cookie. The state therefore carries this token, from which the nonce cannot
+// be recovered, and the callback checks the cookie against the state by
+// hashing the nonce the cookie holds.
+//
+// The PKCE verifier and the OIDC nonce of the flow are derived from the
+// nonce, see DeriveFlowParams. Were the state to carry it, anyone who captured
+// a callback URL, its authorization code unredeemed, could set the matching
+// CSRF cookie in a browser of their own, replay the callback there, and have
+// the server derive the verifier and the nonce of the victim's flow for them,
+// which would defeat both.
+func stateToken(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+// DeriveFlowParams derives the values that bind the login flow with the given
+// nonce to the browser that started it, see provider.FlowParams, keyed by
+// secret, the one auth cookies are signed with:
+//   - the PKCE verifier is the HMAC-SHA256 of "pkce:" and the nonce, base64url
+//     encoded without padding: 43 characters of the unreserved set, the
+//     encoding of 32 octets that RFC 7636 section 4.1 recommends;
+//   - the OIDC nonce is the HMAC-SHA256 of "nonce:" and the nonce, hex encoded.
+//
+// The gateway keeps no state between the redirect to the provider and the
+// callback, so it derives both from the nonce on each side instead of storing
+// them: authRedirect from the nonce it mints, and the callback from the one
+// the CSRF cookie holds, once ValidateCSRFCookie has matched it to the state.
+// Only the browser that started the flow holds that nonce, see stateToken,
+// and only the gateway, and its replicas, which share the secret, can derive
+// anything from it.
+//
+// The labels keep the two apart: the OIDC nonce goes to the provider in the
+// clear, and must say nothing about the verifier. Neither input can be taken
+// for the signing input of an auth cookie either, which, made of base64url
+// and a dot, never holds a colon.
+func DeriveFlowParams(secret []byte, nonce string) provider.FlowParams {
+	return provider.FlowParams{
+		PKCEVerifier: base64.RawURLEncoding.EncodeToString(flowMAC(secret, "pkce:", nonce)),
+		Nonce:        hex.EncodeToString(flowMAC(secret, "nonce:", nonce)),
+	}
+}
+
+// flowMAC returns the HMAC-SHA256 of label and nonce, keyed by secret
+func flowMAC(secret []byte, label, nonce string) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(label + nonce))
+	return mac.Sum(nil)
 }
 
 // ValidateState checks whether the state is of right length.

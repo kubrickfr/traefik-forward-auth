@@ -2,6 +2,8 @@ package tfa
 
 import (
 	"cmp"
+	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -441,9 +443,11 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	r, _ := http.NewRequest("GET", "http://app.example.com", nil)
 	r.Header.Add("X-Forwarded-Host", "app.example.com")
 
-	// No cookie domain or auth url
+	// No cookie domain or auth url. The cookie is named after the state token
+	// of the nonce, the start of its SHA-256, e1b85b27..., and holds the nonce.
 	c := MakeCSRFCookie(r, "12345678901234567890123456789012")
-	assert.Equal("__Host-_forward_auth_csrf_123456", c.Name, "a secure host-only csrf cookie should carry the __Host- prefix")
+	assert.Equal("__Host-_forward_auth_csrf_e1b85b", c.Name, "a secure host-only csrf cookie should carry the __Host- prefix")
+	assert.Equal("12345678901234567890123456789012", c.Value, "csrf cookie should hold the nonce")
 	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 	// Must stay "lax" so that the cookie survives the cross-site redirect back
 	// from the provider
@@ -452,20 +456,22 @@ func TestAuthMakeCSRFCookie(t *testing.T) {
 	// With cookie domain but no auth url
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12222278901234567890123456789012")
-	assert.Equal("__Host-_forward_auth_csrf_122222", c.Name)
+	assert.Equal("__Host-_forward_auth_csrf_cf416f", c.Name)
 	assert.Equal("", c.Domain, "csrf cookie should be host-only without auth host")
 
 	// With cookie domain and auth url
 	config.AuthHost = []string{"auth.example.com"}
 	config.CookieDomains = []CookieDomain{"example.com"}
 	c = MakeCSRFCookie(r, "12333378901234567890123456789012")
-	assert.Equal("_forward_auth_csrf_123333", c.Name, "a domain csrf cookie cannot carry the __Host- prefix")
+	assert.Equal("_forward_auth_csrf_850828", c.Name, "a domain csrf cookie cannot carry the __Host- prefix")
 	assert.Equal("example.com", c.Domain, "csrf cookie should be scoped to the cookie domain with auth host")
 }
 
 func TestCSRFCookieName(t *testing.T) {
+	// The state starts with the state token of the nonce, e1b85b27..., which
+	// the cookie is named after
 	const nonce = "12345678901234567890123456789012"
-	state := nonce + ":google:http://app.example.com/"
+	state := MakeState("http://app.example.com/", &provider.Google{}, nonce)
 	authHost := []string{"auth.example.com"}
 	example := []CookieDomain{"example.com"}
 
@@ -479,15 +485,15 @@ func TestCSRFCookieName(t *testing.T) {
 		wantName       string
 		wantDomain     string
 	}{
-		{name: "overlay mode", host: "app.example.com", wantName: "__Host-_forward_auth_csrf_123456"},
-		{name: "insecure cookie", host: "app.example.com", insecure: true, wantName: "_forward_auth_csrf_123456"},
-		{name: "cookie domain without auth host", host: "app.example.com", cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
-		{name: "auth host mode", host: "app.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_123456", wantDomain: "example.com"},
+		{name: "overlay mode", host: "app.example.com", wantName: "__Host-_forward_auth_csrf_e1b85b"},
+		{name: "insecure cookie", host: "app.example.com", insecure: true, wantName: "_forward_auth_csrf_e1b85b"},
+		{name: "cookie domain without auth host", host: "app.example.com", cookieDomains: example, wantName: "__Host-_forward_auth_csrf_e1b85b"},
+		{name: "auth host mode", host: "app.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_e1b85b", wantDomain: "example.com"},
 		// The callback looks the cookie up on the auth host, under the same name
-		{name: "auth host mode, on the auth host", host: "auth.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_123456", wantDomain: "example.com"},
-		{name: "auth host mode, other domain", host: "other.org", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
-		{name: "custom name", host: "app.example.com", csrfCookieName: "c", wantName: "__Host-c_123456"},
-		{name: "IPv6 literal", host: "[2001:db8::1]:443", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_123456"},
+		{name: "auth host mode, on the auth host", host: "auth.example.com", authHost: authHost, cookieDomains: example, wantName: "_forward_auth_csrf_e1b85b", wantDomain: "example.com"},
+		{name: "auth host mode, other domain", host: "other.org", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_e1b85b"},
+		{name: "custom name", host: "app.example.com", csrfCookieName: "c", wantName: "__Host-c_e1b85b"},
+		{name: "IPv6 literal", host: "[2001:db8::1]:443", authHost: authHost, cookieDomains: example, wantName: "__Host-_forward_auth_csrf_e1b85b"},
 	}
 	for _, cc := range cases {
 		t.Run(cc.name, func(t *testing.T) {
@@ -526,9 +532,9 @@ func TestCSRFCookieName(t *testing.T) {
 	// neither found nor counted, and a longer suffix is not one of ours either
 	initTestConfig()
 	r := httptest.NewRequest("GET", "http://app.example.com/_oauth", nil)
-	plain := config.CSRFCookieName + "_" + nonce[:6]
+	plain := config.CSRFCookieName + "_" + stateToken(nonce)[:6]
 	assert.False(t, isCSRFCookie(r, plain), "a plain-named csrf cookie should not be counted")
-	assert.False(t, isCSRFCookie(r, csrfCookiePrefix(r)+nonce[:7]), "a 7-character suffix should not be counted")
+	assert.False(t, isCSRFCookie(r, csrfCookiePrefix(r)+stateToken(nonce)[:7]), "a 7-character suffix should not be counted")
 	r.AddCookie(&http.Cookie{Name: plain, Value: nonce})
 	_, err := FindCSRFCookie(r, state)
 	assert.ErrorIs(t, err, http.ErrNoCookie, "a plain-named csrf cookie should not be found")
@@ -649,6 +655,7 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 	assert := assert.New(t)
 	initTestConfig()
 
+	const nonce = "12345678901234567890123456789012"
 	c := &http.Cookie{}
 	state := ""
 
@@ -668,8 +675,8 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 	}
 
 	// Should require provider
-	state = "12345678901234567890123456789012:99"
-	c.Value = "12345678901234567890123456789012"
+	state = stateToken(nonce) + ":99"
+	c.Value = nonce
 	valid, _, _, err = ValidateCSRFCookie(c, state)
 	assert.False(valid)
 	if assert.Error(err) {
@@ -677,13 +684,31 @@ func TestAuthValidateCSRFCookie(t *testing.T) {
 	}
 
 	// Should allow valid state
-	state = "12345678901234567890123456789012:p99:url123"
-	c.Value = "12345678901234567890123456789012"
+	state = stateToken(nonce) + ":p99:url123"
+	c.Value = nonce
 	valid, provider, redirect, err := ValidateCSRFCookie(c, state)
 	assert.True(valid, "valid request should return valid")
 	assert.Nil(err, "valid request should not return an error")
 	assert.Equal("p99", provider, "valid request should return correct provider")
 	assert.Equal("url123", redirect, "valid request should return correct redirect")
+
+	// Should reject a cookie that holds the start of the state itself, which
+	// anyone who saw the state could make: only the nonce it hashes from is
+	// accepted
+	c.Value = state[:32]
+	valid, _, _, err = ValidateCSRFCookie(c, state)
+	assert.False(valid, "a cookie copied from the state should not be accepted")
+	if assert.Error(err) {
+		assert.Equal("CSRF cookie does not match state", err.Error())
+	}
+
+	// Likewise a state that starts with the nonce, as states used to
+	c.Value = nonce
+	valid, _, _, err = ValidateCSRFCookie(c, nonce+":p99:url123")
+	assert.False(valid, "a state carrying the nonce itself should not be accepted")
+	if assert.Error(err) {
+		assert.Equal("CSRF cookie does not match state", err.Error())
+	}
 }
 
 func TestValidateState(t *testing.T) {
@@ -706,20 +731,103 @@ func TestMakeState(t *testing.T) {
 
 	redirect := "http://example.com/hello"
 
+	// The state starts with the state token of the nonce, the start of its
+	// SHA-256, 78377b52..., never the nonce itself
+	const token = "78377b525757b494427f89014f97d799"
+
 	// Test with google
 	p := provider.Google{}
 	state := MakeState(redirect, &p, "nonce")
-	assert.Equal("nonce:google:http://example.com/hello", state)
+	assert.Equal(token+":google:http://example.com/hello", state)
 
 	// Test with OIDC
 	p2 := provider.OIDC{}
 	state = MakeState(redirect, &p2, "nonce")
-	assert.Equal("nonce:oidc:http://example.com/hello", state)
+	assert.Equal(token+":oidc:http://example.com/hello", state)
 
 	// Test with Generic OAuth
 	p3 := provider.GenericOAuth{}
 	state = MakeState(redirect, &p3, "nonce")
-	assert.Equal("nonce:generic-oauth:http://example.com/hello", state)
+	assert.Equal(token+":generic-oauth:http://example.com/hello", state)
+
+	// What MakeState makes, ValidateState and ValidateCSRFCookie accept with
+	// the cookie MakeCSRFCookie makes for the same nonce
+	r := httptest.NewRequest("GET", "http://example.com/", nil)
+	_, nonce := Nonce()
+	state = MakeState(redirect, &p, nonce)
+	assert.NotContains(state, nonce, "the state should not carry the nonce")
+	assert.NoError(ValidateState(state))
+	c := MakeCSRFCookie(r, nonce)
+	valid, providerName, gotRedirect, err := ValidateCSRFCookie(c, state)
+	assert.NoError(err)
+	assert.True(valid)
+	assert.Equal("google", providerName)
+	assert.Equal(redirect, gotRedirect)
+	r.AddCookie(c)
+	found, err := FindCSRFCookie(r, state)
+	if assert.NoError(err) {
+		assert.Equal(nonce, found.Value)
+	}
+}
+
+func TestStateToken(t *testing.T) {
+	assert := assert.New(t)
+
+	_, nonce := Nonce()
+	token := stateToken(nonce)
+	assert.Regexp(`^[0-9a-f]{32}$`, token, "state token should be 32 hex characters")
+	assert.Equal(token, stateToken(nonce), "state token should be deterministic")
+	assert.NotEqual(nonce, token, "state token should differ from the nonce")
+
+	_, other := Nonce()
+	assert.NotEqual(token, stateToken(other), "state token should depend on the nonce")
+
+	// Pinned, since replicas must agree on it for a login started on one to
+	// complete on another
+	assert.Equal("e1b85b27d6bcb05846c18e6a48f118e8", stateToken("12345678901234567890123456789012"))
+}
+
+func TestDeriveFlowParams(t *testing.T) {
+	assert := assert.New(t)
+
+	secret := []byte("test-secret-at-least-32-bytes-long")
+	const nonce = "12345678901234567890123456789012"
+
+	flow := DeriveFlowParams(secret, nonce)
+
+	// RFC 7636 section 4.1: 43 to 128 characters of the unreserved set, and
+	// 32 random octets, base64url encoded, make 43
+	assert.Regexp(`^[A-Za-z0-9_-]{43}$`, flow.PKCEVerifier)
+	assert.Regexp(`^[0-9a-f]{64}$`, flow.Nonce)
+
+	// The same on every call, as the callback derives it again
+	assert.Equal(flow, DeriveFlowParams(secret, nonce), "derivation should be deterministic")
+	assert.Equal(flow, DeriveFlowParams(append([]byte(nil), secret...), nonce), "derivation should depend on the secret's value only")
+
+	// Each depends on the nonce and on the secret
+	other := DeriveFlowParams(secret, "abcdefabcdefabcdefabcdefabcdefab")
+	assert.NotEqual(flow.PKCEVerifier, other.PKCEVerifier, "a different nonce should change the verifier")
+	assert.NotEqual(flow.Nonce, other.Nonce, "a different nonce should change the OIDC nonce")
+	other = DeriveFlowParams([]byte("another-secret-at-least-32-bytes-long"), nonce)
+	assert.NotEqual(flow.PKCEVerifier, other.PKCEVerifier, "a different secret should change the verifier")
+	assert.NotEqual(flow.Nonce, other.Nonce, "a different secret should change the OIDC nonce")
+
+	// The two are kept apart, and neither is the nonce they derive from. The
+	// verifier, decoded, is not the MAC the OIDC nonce encodes either.
+	assert.NotEqual(flow.PKCEVerifier, flow.Nonce)
+	assert.NotEqual(nonce, flow.PKCEVerifier)
+	assert.NotEqual(nonce, flow.Nonce)
+	assert.NotContains(flow.Nonce, nonce)
+	assert.NotContains(flow.PKCEVerifier, nonce)
+	raw, err := base64.RawURLEncoding.DecodeString(flow.PKCEVerifier)
+	require.NoError(t, err)
+	assert.NotEqual(flow.Nonce, hex.EncodeToString(raw), "the verifier and the OIDC nonce should use different labels")
+
+	// Pinned, since replicas must agree on it for a login started on one to
+	// complete on another: HMAC-SHA256 of "pkce:" and of "nonce:" followed by
+	// the nonce, keyed by the secret
+	assert.Equal("HRTMI2Q54E9vodcNHjnK_Vv-pKdqhT6Aas4bqc3ILTA", flow.PKCEVerifier)
+	assert.Equal("fb20a1bc0f1e9a238a23807911ae765883d48d5b29b021aba247999bc82c9e09", flow.Nonce)
 }
 
 func TestAuthNonce(t *testing.T) {

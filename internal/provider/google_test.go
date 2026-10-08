@@ -62,6 +62,7 @@ func TestGoogleGetLoginURL(t *testing.T) {
 		ClientSecret: "sectest",
 		Scope:        "scopetest",
 		Prompt:       "consent select_account",
+		PKCE:         true,
 		LoginURL: &url.URL{
 			Scheme: "https",
 			Host:   "google.com",
@@ -70,14 +71,15 @@ func TestGoogleGetLoginURL(t *testing.T) {
 	}
 
 	// Check url
-	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", false))
+	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testFlow, true))
 	assert.Nil(err)
 	assert.Equal("https", uri.Scheme)
 	assert.Equal("google.com", uri.Host)
 	assert.Equal("/auth", uri.Path)
 
-	// Check query string
-	qs := uri.Query()
+	// Check query string: the challenge of the flow, but no nonce, as there is
+	// no ID token to check it in
+	qs := withoutFlowParams(t, uri.Query(), true, false)
 	expectedQs := url.Values{
 		"client_id":     []string{"idtest"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
@@ -87,40 +89,76 @@ func TestGoogleGetLoginURL(t *testing.T) {
 		"state":         []string{"state"},
 	}
 	assert.Equal(expectedQs, qs)
+
+	// Without allowPrompt, as when the callback retries a login that failed
+	// with login_required, the prompt is left out
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testFlow, false))
+	assert.Nil(err)
+	qs = withoutFlowParams(t, uri.Query(), true, false)
+	delete(expectedQs, "prompt")
+	assert.Equal(expectedQs, qs)
+
+	// Neither without PKCE nor without a verifier is there a challenge
+	p.PKCE = false
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testFlow, false))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, false))
+
+	p.PKCE = true
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", FlowParams{}, false))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, false))
 }
 
 func TestGoogleExchangeCode(t *testing.T) {
-	assert := assert.New(t)
+	for _, tc := range []struct {
+		name     string
+		pkce     bool
+		flow     FlowParams
+		verifier string
+	}{
+		{name: "pkce", pkce: true, flow: testFlow, verifier: testFlow.PKCEVerifier},
+		{name: "pkce off", pkce: false, flow: testFlow},
+		{name: "no verifier", pkce: true, flow: FlowParams{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
 
-	// Setup server
-	expected := url.Values{
-		"client_id":     []string{"idtest"},
-		"client_secret": []string{"sectest"},
-		"code":          []string{"code"},
-		"grant_type":    []string{"authorization_code"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
+			// Setup server
+			expected := url.Values{
+				"client_id":     []string{"idtest"},
+				"client_secret": []string{"sectest"},
+				"code":          []string{"code"},
+				"grant_type":    []string{"authorization_code"},
+				"redirect_uri":  []string{"http://example.com/_oauth"},
+			}
+			if tc.verifier != "" {
+				expected.Set("code_verifier", tc.verifier)
+			}
+			server, serverURL := NewOAuthServer(t, map[string]string{
+				"token": expected.Encode(),
+			})
+			defer server.Close()
+
+			// Setup provider
+			p := Google{
+				ClientID:     "idtest",
+				ClientSecret: "sectest",
+				Scope:        "scopetest",
+				Prompt:       "consent select_account",
+				PKCE:         tc.pkce,
+				TokenURL: &url.URL{
+					Scheme: serverURL.Scheme,
+					Host:   serverURL.Host,
+					Path:   "/token",
+				},
+			}
+
+			token, err := p.ExchangeCode("http://example.com/_oauth", "code", tc.flow)
+			assert.Nil(err)
+			assert.Equal("123456789", token)
+		})
 	}
-	server, serverURL := NewOAuthServer(t, map[string]string{
-		"token": expected.Encode(),
-	})
-	defer server.Close()
-
-	// Setup provider
-	p := Google{
-		ClientID:     "idtest",
-		ClientSecret: "sectest",
-		Scope:        "scopetest",
-		Prompt:       "consent select_account",
-		TokenURL: &url.URL{
-			Scheme: serverURL.Scheme,
-			Host:   serverURL.Host,
-			Path:   "/token",
-		},
-	}
-
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
-	assert.Nil(err)
-	assert.Equal("123456789", token)
 }
 
 func TestGoogleGetUser(t *testing.T) {
@@ -143,7 +181,7 @@ func TestGoogleGetUser(t *testing.T) {
 		},
 	}
 
-	userinfo, err := p.GetUser("123456789")
+	userinfo, err := p.GetUser("123456789", testFlow)
 	assert.Nil(err)
 
 	assert.Equal(m{
@@ -229,9 +267,10 @@ func googleExchangeCode(t *testing.T, u *url.URL) error {
 	p := Google{
 		ClientID:     "idtest",
 		ClientSecret: "sectest",
+		PKCE:         true,
 		TokenURL:     u.JoinPath("/token"),
 	}
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code", testFlow)
 	assert.Empty(t, token)
 	return err
 }
@@ -239,7 +278,7 @@ func googleExchangeCode(t *testing.T, u *url.URL) error {
 // googleGetUser fetches the user info from a Google provider whose user info
 // endpoint is served at u
 func googleGetUser(t *testing.T, u *url.URL) error {
-	p := Google{UserURL: u.JoinPath("/userinfo")}
-	_, err := p.GetUser("123456789")
+	p := Google{PKCE: true, UserURL: u.JoinPath("/userinfo")}
+	_, err := p.GetUser("123456789", testFlow)
 	return err
 }

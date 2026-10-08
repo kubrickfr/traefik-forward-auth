@@ -45,6 +45,14 @@ type Config struct {
 	// CallbackPath defines callback URL path.
 	CallbackPath string `mapstructure:"callback-path"`
 	// Secret defines secret used for signing a token (required).
+	//
+	// It also keys the derivation of the PKCE verifier and the OIDC nonce of
+	// each login, see DeriveFlowParams, which the gateway derives once when it
+	// sends the user to the provider and again at the callback. It must
+	// therefore be identical on every replica, as it already had to be for
+	// the auth cookies, and changing it, besides logging every user out,
+	// aborts the logins in flight: their callback fails once, and the next
+	// request starts the login over.
 	Secret string `mapstructure:"secret"`
 	// TrustedIPAddresses define list of trusted IP addresses or IP networks (in CIDR notation) that are considered authenticated. Comma separated.
 	TrustedIPAddresses []string `mapstructure:"trusted-ip-addresses"`
@@ -102,6 +110,13 @@ func init() {
 	viper.SetDefault("providers.oidc.scopes", "profile,email")
 	viper.SetDefault("providers.generic-oauth.token-style", "header")
 	viper.SetDefault("providers.generic-oauth.scopes", "profile,email")
+
+	// PKCE binds the authorization code to the login flow that requested it.
+	// Turn it off only for a provider that rejects the PKCE parameters, see
+	// provider.OAuthProvider.PKCE.
+	viper.SetDefault("providers.google.pkce", true)
+	viper.SetDefault("providers.oidc.pkce", true)
+	viper.SetDefault("providers.generic-oauth.pkce", true)
 
 	// Rules default values are defined in (*Config).setup below.
 

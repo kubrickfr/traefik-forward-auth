@@ -53,13 +53,13 @@ func (o *GenericOAuth) Setup() error {
 }
 
 // GetLoginURL provides the login url for the given redirect uri and state
-func (o *GenericOAuth) GetLoginURL(redirectURI, state string, allowPrompt bool) string {
-	return o.OAuthGetLoginURL(redirectURI, state, allowPrompt)
+func (o *GenericOAuth) GetLoginURL(redirectURI, state string, flow FlowParams, allowPrompt bool) string {
+	return o.OAuthGetLoginURL(redirectURI, state, flow, allowPrompt)
 }
 
 // ExchangeCode exchanges the given redirect uri and code for a token
-func (o *GenericOAuth) ExchangeCode(redirectURI, code string) (string, error) {
-	token, err := o.OAuthExchangeCode(redirectURI, code)
+func (o *GenericOAuth) ExchangeCode(redirectURI, code string, flow FlowParams) (string, error) {
+	token, err := o.OAuthExchangeCode(redirectURI, code, flow)
 	if err != nil {
 		return "", err
 	}
@@ -67,8 +67,9 @@ func (o *GenericOAuth) ExchangeCode(redirectURI, code string) (string, error) {
 	return token.AccessToken, nil
 }
 
-// GetUser uses the given token and returns a UserID
-func (o *GenericOAuth) GetUser(token string) (any, error) {
+// GetUser uses the given token and returns a UserID. There is no ID token,
+// and so no nonce to check: the flow binds the login through PKCE only.
+func (o *GenericOAuth) GetUser(token string, _ FlowParams) (any, error) {
 	req, err := http.NewRequest("GET", o.UserURL, nil)
 	if err != nil {
 		return "", err

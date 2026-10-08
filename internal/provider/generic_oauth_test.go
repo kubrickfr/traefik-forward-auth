@@ -49,6 +49,7 @@ func TestGenericOAuthGetLoginURL(t *testing.T) {
 		ClientSecret: "secret",
 		OAuthProvider: OAuthProvider{
 			Scopes: []string{"scopetest"},
+			PKCE:   true,
 		},
 	}
 	err := p.Setup()
@@ -57,14 +58,15 @@ func TestGenericOAuthGetLoginURL(t *testing.T) {
 	}
 
 	// Check url
-	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", true))
+	uri, err := url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testFlow, true))
 	assert.Nil(err)
 	assert.Equal("https", uri.Scheme)
 	assert.Equal("provider.com", uri.Host)
 	assert.Equal("/oauth2/auth", uri.Path)
 
-	// Check query string
-	qs := uri.Query()
+	// Check query string: the challenge of the flow, but no nonce, as there is
+	// no ID token to check it in
+	qs := withoutFlowParams(t, uri.Query(), true, false)
 	expectedQs := url.Values{
 		"client_id":     []string{"idtest"},
 		"redirect_uri":  []string{"http://example.com/_oauth"},
@@ -73,44 +75,72 @@ func TestGenericOAuthGetLoginURL(t *testing.T) {
 		"state":         []string{"state"},
 	}
 	assert.Equal(expectedQs, qs)
+
+	// Neither without PKCE nor without a verifier is there a challenge
+	p.PKCE = false
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", testFlow, true))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, false))
+
+	p.PKCE = true
+	uri, err = url.Parse(p.GetLoginURL("http://example.com/_oauth", "state", FlowParams{}, true))
+	assert.Nil(err)
+	assert.Equal(expectedQs, withoutFlowParams(t, uri.Query(), false, false))
 }
 
 func TestGenericOAuthExchangeCode(t *testing.T) {
-	assert := assert.New(t)
+	for _, tc := range []struct {
+		name     string
+		pkce     bool
+		flow     FlowParams
+		verifier string
+	}{
+		{name: "pkce", pkce: true, flow: testFlow, verifier: testFlow.PKCEVerifier},
+		{name: "pkce off", pkce: false, flow: testFlow},
+		{name: "no verifier", pkce: true, flow: FlowParams{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
 
-	// Setup server
-	expected := url.Values{
-		"client_id":     []string{"idtest"},
-		"client_secret": []string{"sectest"},
-		"code":          []string{"code"},
-		"grant_type":    []string{"authorization_code"},
-		"redirect_uri":  []string{"http://example.com/_oauth"},
+			// Setup server
+			expected := url.Values{
+				"client_id":     []string{"idtest"},
+				"client_secret": []string{"sectest"},
+				"code":          []string{"code"},
+				"grant_type":    []string{"authorization_code"},
+				"redirect_uri":  []string{"http://example.com/_oauth"},
+			}
+			if tc.verifier != "" {
+				expected.Set("code_verifier", tc.verifier)
+			}
+			server, serverURL := NewOAuthServer(t, map[string]string{
+				"token": expected.Encode(),
+			})
+			defer server.Close()
+
+			// Setup provider
+			p := GenericOAuth{
+				AuthURL:       "https://provider.com/oauth2/auth",
+				TokenURL:      serverURL.String() + "/token",
+				UserURL:       "https://provider.com/oauth2/user",
+				ClientID:      "idtest",
+				ClientSecret:  "sectest",
+				OAuthProvider: OAuthProvider{PKCE: tc.pkce},
+			}
+			err := p.Setup()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// We force AuthStyleInParams to prevent the test failure when the
+			// AuthStyleInHeader is attempted
+			p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+
+			token, err := p.ExchangeCode("http://example.com/_oauth", "code", tc.flow)
+			assert.Nil(err)
+			assert.Equal("123456789", token)
+		})
 	}
-	server, serverURL := NewOAuthServer(t, map[string]string{
-		"token": expected.Encode(),
-	})
-	defer server.Close()
-
-	// Setup provider
-	p := GenericOAuth{
-		AuthURL:      "https://provider.com/oauth2/auth",
-		TokenURL:     serverURL.String() + "/token",
-		UserURL:      "https://provider.com/oauth2/user",
-		ClientID:     "idtest",
-		ClientSecret: "sectest",
-	}
-	err := p.Setup()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// We force AuthStyleInParams to prevent the test failure when the
-	// AuthStyleInHeader is attempted
-	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
-
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
-	assert.Nil(err)
-	assert.Equal("123456789", token)
 }
 
 func TestGenericOAuthGetUser(t *testing.T) {
@@ -137,7 +167,7 @@ func TestGenericOAuthGetUser(t *testing.T) {
 	// AuthStyleInHeader is attempted
 	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
 
-	userinfo, err := p.GetUser("123456789")
+	userinfo, err := p.GetUser("123456789", testFlow)
 	assert.Nil(err)
 
 	assert.Equal(m{
@@ -222,18 +252,19 @@ func TestGenericOAuthGetUserDoesNotFollowRedirect(t *testing.T) {
 // whose token endpoint is served at u
 func genericOAuthExchangeCode(t *testing.T, u *url.URL) error {
 	p := GenericOAuth{
-		AuthURL:      "https://provider.com/oauth2/auth",
-		TokenURL:     u.JoinPath("/token").String(),
-		UserURL:      "https://provider.com/oauth2/user",
-		ClientID:     "idtest",
-		ClientSecret: "sectest",
+		AuthURL:       "https://provider.com/oauth2/auth",
+		TokenURL:      u.JoinPath("/token").String(),
+		UserURL:       "https://provider.com/oauth2/user",
+		ClientID:      "idtest",
+		ClientSecret:  "sectest",
+		OAuthProvider: OAuthProvider{PKCE: true},
 	}
 	if err := p.Setup(); err != nil {
 		t.Fatal(err)
 	}
 	p.Config.Endpoint.AuthStyle = oauth2.AuthStyleInParams
 
-	token, err := p.ExchangeCode("http://example.com/_oauth", "code")
+	token, err := p.ExchangeCode("http://example.com/_oauth", "code", testFlow)
 	assert.Empty(t, token)
 	return err
 }
@@ -254,7 +285,7 @@ func genericOAuthGetUser(tokenStyle string) providerCall {
 		if err := p.Setup(); err != nil {
 			t.Fatal(err)
 		}
-		_, err := p.GetUser("123456789")
+		_, err := p.GetUser("123456789", testFlow)
 		return err
 	}
 }
@@ -300,7 +331,7 @@ func TestGenericOAuthGetUserErrorOmitsQueryToken(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			_, err := p.GetUser(token)
+			_, err := p.GetUser(token, testFlow)
 			if assert.Error(t, err) {
 				assert.Contains(t, err.Error(), "user info request failed: ")
 				assert.NotContains(t, err.Error(), token, "error should not carry the request URL")
