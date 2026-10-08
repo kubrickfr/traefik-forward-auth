@@ -45,7 +45,13 @@ func SignToken(object any, expiryUnixSeconds int64, secret []byte) (string, erro
 	return token.SignedString(secret)
 }
 
-var jwtParser = jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+// jwtParser accepts only HS256, and only tokens that carry an "exp" claim: the
+// library treats "exp" as optional by default, and a token without one would
+// never expire.
+var jwtParser = jwt.NewParser(
+	jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	jwt.WithExpirationRequired(),
+)
 
 func VerifyToken(token string, secret []byte) (any, error) {
 	tok, err := jwtParser.Parse(token, func(token *jwt.Token) (any, error) { return secret, nil })

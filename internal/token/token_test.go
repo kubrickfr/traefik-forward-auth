@@ -109,6 +109,23 @@ func Test_verifyToken(t *testing.T) {
 		assert.Error(err)
 	})
 
+	t.Run("should not pass without expiry", func(t *testing.T) {
+		// Correctly signed, but with no "exp" claim, or one of zero, which
+		// golang-jwt reads as absent: such a token would otherwise be valid
+		// forever
+		for name, claims := range map[string]jwt.MapClaims{
+			"missing": {userinfoKey: userinfo},
+			"zero":    {"exp": 0, userinfoKey: userinfo},
+		} {
+			token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+			tokenString, err := token.SignedString(secret)
+			require.NoError(t, err)
+
+			_, err = VerifyToken(tokenString, secret)
+			assert.ErrorIs(t, err, jwt.ErrTokenRequiredClaimMissing, "exp: %s", name)
+		}
+	})
+
 	t.Run("should catch expired", func(t *testing.T) {
 		assert := assert.New(t)
 
