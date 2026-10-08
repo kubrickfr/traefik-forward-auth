@@ -409,6 +409,48 @@ providers:
 	})
 }
 
+func TestConfigRejectsHostPrefixedCookieName(t *testing.T) {
+	configWith := func(key, name string) string {
+		return `
+secret: test-secret-at-least-32-bytes-long
+providers:
+  google:
+    client-id: id
+    client-secret: secret
+` + key + `: ` + name + `
+`
+	}
+
+	// __Host- is applied automatically wherever it can be, __Secure- would be
+	// refused under insecure-cookie, and browsers match both
+	// case-insensitively
+	for _, key := range []string{"cookie-name", "csrf-cookie-name"} {
+		for name, prefix := range map[string]string{
+			"__Host-session":   "__Host-",
+			"__host-session":   "__Host-",
+			"__hOsT-session":   "__Host-",
+			"__Secure-session": "__Secure-",
+			"__secure-session": "__Secure-",
+		} {
+			t.Run(key+"="+name, func(t *testing.T) {
+				_, err := NewConfig(prepareTmpFile("*.yaml", configWith(key, name)))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `"`+key+`"`)
+				assert.Contains(t, err.Error(), `must not start with "`+prefix+`"`)
+				assert.Contains(t, err.Error(), "reserved")
+				assert.Contains(t, err.Error(), "applied automatically")
+			})
+		}
+
+		t.Run(key+" containing a prefix further in is accepted", func(t *testing.T) {
+			for _, name := range []string{"my__Host-session", "my__Secure-session"} {
+				_, err := NewConfig(prepareTmpFile("*.yaml", configWith(key, name)))
+				assert.NoError(t, err, "name: %s", name)
+			}
+		})
+	}
+}
+
 func TestConfigGetProvider(t *testing.T) {
 	assert := assert.New(t)
 	c := initTestConfig()

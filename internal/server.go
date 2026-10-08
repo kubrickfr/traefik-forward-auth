@@ -116,8 +116,10 @@ func getCookiesByName(r *http.Request, name string) []*http.Cookie {
 
 func GetUserinfoFromCookie(r *http.Request) any {
 	// Check all cookies in case there are conflicting cookies
-	// (e.g. conflicting cookie from parent domain for "auth host mode")
-	cookies := getCookiesByName(r, config.CookieName)
+	// (e.g. conflicting cookie from parent domain for "auth host mode").
+	// Only the name issued for this request counts: where it carries the
+	// __Host- prefix, a cookie planted under the plain name is ignored.
+	cookies := getCookiesByName(r, authCookieName(r))
 
 	for _, c := range cookies {
 		object, err := token.VerifyToken(c.Value, config.secretBytes)
@@ -161,11 +163,13 @@ func (s *Server) hardAuthHandler(providerName, rule string, authPred authrule.Pr
 // 401 rather than redirecting them to the provider.
 //
 // This is intended for routes that cannot act on a redirect, such as background
-// or XHR requests. Redirecting those is not only useless to the caller, it also
-// mints a CSRF cookie for a login flow that will never complete. Enough of those
-// make authRedirect purge every CSRF cookie, including the one of any login flow
-// concurrently in progress, which breaks an interactive login happening in
-// another tab of the same browser.
+// or XHR requests. Redirecting those is not only useless to the caller, each
+// redirect also mints a CSRF cookie for a login flow that will never complete,
+// which the browser carries for its full lifetime. Past maxCSRFCookies,
+// authRedirect evicts the oldest of them, so a flood of such requests still
+// evicts the CSRF cookie of a login flow in progress once enough abandoned
+// flows have been started after it, which breaks an interactive login
+// happening in another tab of the same browser.
 func (s *Server) denyAuthHandler(providerName, rule string, authPred authrule.Predicate) http.HandlerFunc {
 	return s.authHandler(providerName, rule, authModeDeny, authPred)
 }
@@ -397,9 +401,10 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 		logger := s.logger(r, "Logout", "default", "Handling logout")
 		logger.Info("Logged out user")
 
-		// Clear cookie, and the one an older version may have scoped to the host
+		// Clear cookie, and the ones older versions may have set under another
+		// name or scope
 		http.SetCookie(w, ClearCookie(r))
-		if legacy := clearLegacyCookie(r); legacy != nil {
+		for _, legacy := range clearLegacyCookie(r) {
 			http.SetCookie(w, legacy)
 		}
 
@@ -422,7 +427,8 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 }
 
 // maxCSRFCookies is the number of CSRF cookies a request may already carry
-// before authRedirect purges them all.
+// before authRedirect clears the oldest of them, keeping the newest
+// maxCSRFCookies.
 //
 // Each auth flow gets its own uniquely named CSRF cookie, so that concurrent
 // flows (e.g. several tabs) do not clobber each other's. Flows that never
@@ -430,6 +436,14 @@ func (s *Server) LogoutHandler() http.HandlerFunc {
 // full 1h lifetime though, and enough of them make the Cookie header too large
 // for the servers it is sent to. The threshold bounds that accumulation while
 // still permitting a reasonable number of concurrent logins.
+//
+// The oldest come first in the Cookie header, as returned by r.Cookies():
+// RFC 6265 section 5.4 recommends that user agents list cookies with paths of
+// equal length by creation time, earliest first, as browsers do, and CSRF
+// cookies all have Path=/.
+// Keeping the newest lets a login in flight in another tab survive a
+// background request that crosses the threshold: its cookie outlives
+// maxCSRFCookies flows started after it, and only the next one evicts it.
 const maxCSRFCookies = 5
 
 func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *http.Request, p provider.Provider, returnUrl string, allowPrompt bool) {
@@ -441,15 +455,18 @@ func (s *Server) authRedirect(logger *logrus.Entry, w http.ResponseWriter, r *ht
 		return
 	}
 
-	// Purge accumulated CSRF cookies once past the threshold
+	// Past the threshold, purge the oldest CSRF cookies, keeping the newest
 	csrfCookies := lo.Filter(r.Cookies(), func(c *http.Cookie, _ int) bool {
-		return isCSRFCookie(c.Name)
+		return isCSRFCookie(r, c.Name)
 	})
-	if len(csrfCookies) > maxCSRFCookies {
-		for _, v := range csrfCookies {
+	if excess := len(csrfCookies) - maxCSRFCookies; excess > 0 {
+		for _, v := range csrfCookies[:excess] {
 			http.SetCookie(w, ClearCSRFCookie(r, v))
 		}
-		logger.WithField("count", len(csrfCookies)).Debug("Purged accumulated CSRF cookies")
+		logger.WithFields(logrus.Fields{
+			"count":  len(csrfCookies),
+			"purged": excess,
+		}).Debug("Purged the oldest CSRF cookies")
 	}
 
 	// Set the CSRF cookie
